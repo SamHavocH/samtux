@@ -34,5 +34,5 @@ Arquitetura, protocolo e desenvolvimento: [PROJECT.md](PROJECT.md).
 
 ## Licença
 
-`assets/scrcpy-server` é da Genymobile e de Romain Vimont, sob
-[Apache-2.0](assets/LICENSE.scrcpy-server). O código do bscrcpy ainda não tem licença definida.
+[MIT](LICENSE), exceto `assets/scrcpy-server`, que é da Genymobile e de Romain Vimont, sob
+[Apache-2.0](assets/LICENSE.scrcpy-server).

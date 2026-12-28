@@ -7,8 +7,8 @@ pkgrel=1
 pkgdesc='Mirror and control an Android device over adb, written in Blood'
 arch=('x86_64')
 url='https://github.com/SamHavocH/bscrcpy'
-# This is the license of the bundled scrcpy-server; bscrcpy itself does not state one yet.
-license=('Apache-2.0')
+# Apache-2.0 is for the bundled scrcpy-server.
+license=('MIT' 'Apache-2.0')
 # makepkg pins the FFmpeg libraries to the major versions used in the build. The program reads
 # their structs directly and refuses any other.
 depends=('glibc' 'sdl2' 'android-tools' 'ffmpeg' 'libavcodec.so' 'libavutil.so' 'libswresample.so')
@@ -56,4 +56,5 @@ package() {
   cd bscrcpy
   install -Dm755 build/bscrcpy -t "$pkgdir/usr/bin"
   install -Dm644 assets/scrcpy-server -t "$pkgdir/usr/share/bscrcpy"
+  install -Dm644 LICENSE assets/LICENSE.scrcpy-server -t "$pkgdir/usr/share/licenses/$pkgname"
 }
