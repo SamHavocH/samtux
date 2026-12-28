@@ -1,26 +1,26 @@
 /// Wi-Fi pairing and arrival tracking against recorded adb output.
-namespace bscrcpy.wireless_tests
+namespace samtux.wireless_tests
 
 priv const WIFI: str = "adb-ABC123-x1Y2z3._adb-tls-connect._tcp"
 
-priv fn seen(listing: str) -> Vec<bscrcpy.adb.Device> { bscrcpy.adb.parse_devices(listing) }
+priv fn seen(listing: str) -> Vec<samtux.adb.Device> { samtux.adb.parse_devices(listing) }
 
 test "the phone that read the code is found among the services" {
-    let s = bscrcpy.adb.parse_services("List of discovered mdns services\nadb-ABC123-x1Y2z3\t_adb-tls-connect._tcp\t192.168.0.9:41001\nother\t_adb-tls-pairing._tcp\t192.168.0.8:4000\nbscrcpy-77\t_adb-tls-pairing._tcp\t192.168.0.9:37001\n\n")
+    let s = samtux.adb.parse_services("List of discovered mdns services\nadb-ABC123-x1Y2z3\t_adb-tls-connect._tcp\t192.168.0.9:41001\nother\t_adb-tls-pairing._tcp\t192.168.0.8:4000\nsamtux-77\t_adb-tls-pairing._tcp\t192.168.0.9:37001\n\n")
     assert s.len() == 3
-    assert bscrcpy.adb.pairing_address(s, "bscrcpy-77") == .Some("192.168.0.9:37001")
-    assert bscrcpy.adb.pairing_address(s, "adb-ABC123-x1Y2z3") is .None
-    assert bscrcpy.adb.pairing_text("bscrcpy-77", "secret") == "WIFI:T:ADB;S:bscrcpy-77;P:secret;;"
+    assert samtux.adb.pairing_address(s, "samtux-77") == .Some("192.168.0.9:37001")
+    assert samtux.adb.pairing_address(s, "adb-ABC123-x1Y2z3") is .None
+    assert samtux.adb.pairing_text("samtux-77", "secret") == "WIFI:T:ADB;S:samtux-77;P:secret;;"
 }
 
 test "one phone on cable and Wi-Fi is not two" {
-    assert bscrcpy.adb.pick_device(seen("$WIFI\tdevice\nABC123\tdevice\n"), "")? == "ABC123"
-    assert bscrcpy.adb.pick_device(seen("$WIFI\tdevice\n"), "")? == WIFI
-    assert (try bscrcpy.adb.pick_device(seen("$WIFI\tdevice\nZZZ\tdevice\n"), "")) is .Err(.Ambiguous(_))
+    assert samtux.adb.pick_device(seen("$WIFI\tdevice\nABC123\tdevice\n"), "")? == "ABC123"
+    assert samtux.adb.pick_device(seen("$WIFI\tdevice\n"), "")? == WIFI
+    assert (try samtux.adb.pick_device(seen("$WIFI\tdevice\nZZZ\tdevice\n"), "")) is .Err(.Ambiguous(_))
 }
 
 test "each arrival over Wi-Fi counts once" {
-    let a = bscrcpy.adb.Arrivals.new()
+    let a = samtux.adb.Arrivals.new()
     a.see(seen("ABC123\tdevice\n"))
     assert a.take() is .None
     a.see(seen("ABC123\tdevice\n$WIFI\toffline\n"))
@@ -48,7 +48,7 @@ test "tracking answers, one byte at a time" {
     let got: Vec<str> = []
     for i in 0..raw.len() {
         inbox.push_str_range(raw, i, 1)
-        while bscrcpy.adb.take_listing(mut inbox, mut is_open)? is .Some(text) { got.push(text) }
+        while samtux.adb.take_listing(mut inbox, mut is_open)? is .Some(text) { got.push(text) }
     }
     assert got == ["", "ABC123\tdevice\n", "\n\n"]
 }
@@ -58,8 +58,8 @@ test "a refused or garbled answer is an error" {
         let inbox = std.bytes.Bytes.new()
         inbox.push_str(raw)
         let is_open = false
-        match try bscrcpy.adb.take_listing(mut inbox, mut is_open) {
-            .Err(e) => assert (e == bscrcpy.adb.TrackError.Refused) == refused,
+        match try samtux.adb.take_listing(mut inbox, mut is_open) {
+            .Err(e) => assert (e == samtux.adb.TrackError.Refused) == refused,
             .Ok(_) => assert false,
         }
     }
@@ -67,20 +67,20 @@ test "a refused or garbled answer is an error" {
 
 test "the same phone is found again, however it is connected" {
     let other = "adb-ABC123-QqQ._adb-tls-connect._tcp"
-    assert bscrcpy.adb.find_again(seen("ZZZ\tdevice\n$WIFI\tdevice\n"), WIFI) == .Some(WIFI)
-    assert bscrcpy.adb.find_again(seen("$WIFI\toffline\nABC123\tdevice\n"), WIFI) == .Some("ABC123")
-    assert bscrcpy.adb.find_again(seen("$other\tdevice\n"), "ABC123") == .Some(other)
-    assert bscrcpy.adb.find_again(seen("ZZZ\tdevice\n$WIFI\toffline\n"), WIFI) is .None
+    assert samtux.adb.find_again(seen("ZZZ\tdevice\n$WIFI\tdevice\n"), WIFI) == .Some(WIFI)
+    assert samtux.adb.find_again(seen("$WIFI\toffline\nABC123\tdevice\n"), WIFI) == .Some("ABC123")
+    assert samtux.adb.find_again(seen("$other\tdevice\n"), "ABC123") == .Some(other)
+    assert samtux.adb.find_again(seen("ZZZ\tdevice\n$WIFI\toffline\n"), WIFI) is .None
 }
 
 test "where a wireless phone listens" {
-    let s = bscrcpy.adb.parse_services("adb-ABC123-x1Y2z3\t_adb-tls-connect._tcp\t192.168.0.9:41001\n")
-    assert bscrcpy.adb.connect_address(s, WIFI) == .Some("192.168.0.9:41001")
-    assert bscrcpy.adb.connect_address(s, "ABC123") is .None
+    let s = samtux.adb.parse_services("adb-ABC123-x1Y2z3\t_adb-tls-connect._tcp\t192.168.0.9:41001\n")
+    assert samtux.adb.connect_address(s, WIFI) == .Some("192.168.0.9:41001")
+    assert samtux.adb.connect_address(s, "ABC123") is .None
 }
 
 test "a phone already dealt with does not arrive again" {
-    let a = bscrcpy.adb.Arrivals.new()
+    let a = samtux.adb.Arrivals.new()
     a.see(seen("$WIFI\tdevice\n"))
     a.forget()
     a.see(seen("$WIFI\tdevice\n"))

@@ -1,5 +1,5 @@
 /// The window's end of the two files: says whether Claude may come in, and does what it asks.
-namespace bscrcpy.agent
+namespace samtux.agent
 
 priv const LOOK_EVERY_NS: u64 = 40_000_000
 
@@ -22,7 +22,7 @@ priv fn discard(path: str) needs { std.sys.Fs } {
 }
 
 /// Lets Claude in, or tells it the new picture size. False when it could not.
-pub fn Gate.open(mut g: Gate, serial: str, video: bscrcpy.ui.Size) -> bool needs { std.sys.Fs, std.sys.Process } {
+pub fn Gate.open(mut g: Gate, serial: str, video: samtux.ui.Size) -> bool needs { std.sys.Fs, std.sys.Process } {
     if g.dir.is_empty() { return false }
     if !g.is_open { discard("${g.dir}/request") }
     let pass = Pass { pid: std.sys.Process.pid(), serial: serial.clone(), width: video.width, height: video.height }
@@ -37,13 +37,13 @@ pub fn Gate.open(mut g: Gate, serial: str, video: bscrcpy.ui.Size) -> bool needs
 }
 
 /// Stops Claude at once: whatever it had asked for is dropped, except letting go of the screen.
-pub fn Gate.shut(mut g: Gate) -> Vec<bscrcpy.protocol.ControlMsg> needs { std.sys.Fs } {
+pub fn Gate.shut(mut g: Gate) -> Vec<samtux.protocol.ControlMsg> needs { std.sys.Fs } {
     if !g.is_open { return [] }
     g.is_open = false
     discard("${g.dir}/allowed")
     discard("${g.dir}/request")
     g.is_busy = false
-    let last: Vec<bscrcpy.protocol.ControlMsg> = []
+    let last: Vec<samtux.protocol.ControlMsg> = []
     for s in g.steps {
         if s.msg is .Touch { action: .Up, .. } { last.push(s.msg.clone()) }
     }
@@ -52,7 +52,7 @@ pub fn Gate.shut(mut g: Gate) -> Vec<bscrcpy.protocol.ControlMsg> needs { std.sy
 }
 
 /// The messages due by `now`.
-pub fn Gate.due(mut g: Gate, now: u64, video: bscrcpy.ui.Size) -> Vec<bscrcpy.protocol.ControlMsg> needs { std.sys.Fs } requires video.width > 0 && video.height > 0 {
+pub fn Gate.due(mut g: Gate, now: u64, video: samtux.ui.Size) -> Vec<samtux.protocol.ControlMsg> needs { std.sys.Fs } requires video.width > 0 && video.height > 0 {
     if !g.is_open { return [] }
     if !g.is_busy {
         if now < g.look_at { return [] }
@@ -62,7 +62,7 @@ pub fn Gate.due(mut g: Gate, now: u64, video: bscrcpy.ui.Size) -> Vec<bscrcpy.pr
         g.started = now
         g.is_busy = true
     }
-    let out: Vec<bscrcpy.protocol.ControlMsg> = []
+    let out: Vec<samtux.protocol.ControlMsg> = []
     let later: Vec<Step> = []
     for s in g.steps {
         if g.started + s.at_ms * 1_000_000 <= now { out.push(s.msg.clone()) } else { later.push(s.clone()) }

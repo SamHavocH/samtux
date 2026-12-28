@@ -1,4 +1,4 @@
-# bscrcpy — Cliente scrcpy em Blood
+# samtux — Cliente scrcpy em Blood
 
 > **Status:** experimental / MVP
 > **Linguagem:** Blood 0.0.25
@@ -86,18 +86,18 @@ socket (clipboard, confirmação).
 
 ## Sem cabo
 
-- `bscrcpy pair` mostra o QR `WIFI:T:ADB;S:<nome>;P:<senha>;;` (desenhado pelo `qrencode`). O celular
+- `samtux pair` mostra o QR `WIFI:T:ADB;S:<nome>;P:<senha>;;` (desenhado pelo `qrencode`). O celular
   que o lê anuncia `_adb-tls-pairing._tcp` com aquele nome, e aí basta `adb pair`. Depois disso o
   servidor do `adb` reconecta sozinho sempre que o celular aparece na rede.
-- `bscrcpy watch` acompanha `host:track-devices` no servidor do `adb` e, quando chega um celular por
-  Wi-Fi com a tela acesa, abre outro processo do bscrcpy e espera ele terminar. A tela acesa separa o
+- `samtux watch` acompanha `host:track-devices` no servidor do `adb` e, quando chega um celular por
+  Wi-Fi com a tela acesa, abre outro processo do samtux e espera ele terminar. A tela acesa separa o
   toque no botão de um celular que voltou à rede sozinho.
 - O mesmo celular no cabo e no Wi-Fi conta como um só; o cabo tem preferência.
 
 ## Conexão perdida
 
 - A janela sobrevive à sessão: `mirror` troca de `Session` e mantém `Mirror`. O decodificador recomeça.
-- Por Wi-Fi, a conexão pode morrer sem fechar. Depois de 4 s sem nenhum dado (15 s sem som), o bscrcpy
+- Por Wi-Fi, a conexão pode morrer sem fechar. Depois de 4 s sem nenhum dado (15 s sem som), o samtux
   pergunta ao celular se ele está vivo e, se não, manda o `adb` largar a conexão.
 - Botão desligado: a porta do celular recusa a conexão, e a janela fecha. Fora de alcance: ninguém
   responde, e a janela espera até 1 minuto.
@@ -107,8 +107,8 @@ socket (clipboard, confirmação).
 ## Barra de botões e Claude
 
 - `src/ui/toolbar.blood` desenha a barra em memória, sem fontes nem arquivos; `Screen.set_bar` a envia.
-- `bscrcpy mcp` é um servidor MCP em stdin/stdout. Lê a tela com `uiautomator` e `screencap`, pelo `adb`.
-- Toques, teclas e texto passam pela janela, por dois arquivos em `$XDG_RUNTIME_DIR/bscrcpy` (só do
+- `samtux mcp` é um servidor MCP em stdin/stdout. Lê a tela com `uiautomator` e `screencap`, pelo `adb`.
+- Toques, teclas e texto passam pela janela, por dois arquivos em `$XDG_RUNTIME_DIR/samtux` (só do
   usuário): `allowed` existe enquanto o botão está ligado; `request` é uma ação, apagada quando feita.
 - Texto fora do ASCII é colado pela área de transferência do celular. Quebra de linha nunca vira Enter.
 - As instruções do servidor mandam o Claude confirmar antes de enviar mensagens e tratar o que está na
@@ -145,7 +145,7 @@ sudo pacman -S --needed clang lld ffmpeg sdl2-compat android-tools
 export PATH="$HOME/.blood/bin:$PATH"      # fish: fish_add_path ~/.blood/bin
 
 blood check && blood test && blood lint
-mkdir -p build && blood build -o build/bscrcpy
+mkdir -p build && blood build -o build/samtux
 tests/e2e/run.py software nvdec           # sem celular e sem abrir janela
 ```
 

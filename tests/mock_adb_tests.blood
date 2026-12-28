@@ -1,41 +1,41 @@
 /// Session set-up against recorded `adb` and an in-process server.
-namespace bscrcpy.adb_tests
+namespace samtux.adb_tests
 
 priv const TWO: str = "* daemon started successfully\nList of devices attached\nABC123\tdevice\n192.168.0.9:5555\tdevice\n\n"
 priv const ONE: str = "List of devices attached\nABC123\tdevice\nZZZ\tunauthorized\n\n"
 
 test "device listing" {
-    let d = bscrcpy.adb.parse_devices(ONE)
+    let d = samtux.adb.parse_devices(ONE)
     assert d.len() == 2
     assert d[0].serial == "ABC123" && d[0].state == "device"
     assert d[1].state == "unauthorized"
 }
 
 test "choosing a device" {
-    assert bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(ONE), "")? == "ABC123"
-    assert bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(TWO), "192.168.0.9:5555")? == "192.168.0.9:5555"
-    assert (try bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(TWO), "")) is .Err(.Ambiguous(_))
-    assert (try bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(ONE), "ZZZ")) is .Err(.NotReady { .. })
-    assert (try bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(ONE), "nope")) is .Err(.NotFound(_))
-    assert (try bscrcpy.adb.pick_device([], "")) is .Err(.NoDevice)
+    assert samtux.adb.pick_device(samtux.adb.parse_devices(ONE), "")? == "ABC123"
+    assert samtux.adb.pick_device(samtux.adb.parse_devices(TWO), "192.168.0.9:5555")? == "192.168.0.9:5555"
+    assert (try samtux.adb.pick_device(samtux.adb.parse_devices(TWO), "")) is .Err(.Ambiguous(_))
+    assert (try samtux.adb.pick_device(samtux.adb.parse_devices(ONE), "ZZZ")) is .Err(.NotReady { .. })
+    assert (try samtux.adb.pick_device(samtux.adb.parse_devices(ONE), "nope")) is .Err(.NotFound(_))
+    assert (try samtux.adb.pick_device([], "")) is .Err(.NoDevice)
 }
 
 test "prepare pushes, then forwards" {
     let log = Shared.new(Mutex.new<Vec<str>>([]))
     defer log.release_mutex()
-    provide { bscrcpy.adb.Adb.Recorded(ONE.clone(), log.share()) } {
-        bscrcpy.adb.prepare("ABC123", "/srv/scrcpy-server", 27183, 0x0abc_def1)?
+    provide { samtux.adb.Adb.Recorded(ONE.clone(), log.share()) } {
+        samtux.adb.prepare("ABC123", "/srv/scrcpy-server", 27183, 0x0abc_def1)?
     }
     let seen = log.with_mutex { v => v.clone() }
     assert seen == [
-        "-s ABC123 push /srv/scrcpy-server /data/local/tmp/bscrcpy-server.jar",
+        "-s ABC123 push /srv/scrcpy-server /data/local/tmp/samtux-server.jar",
         "-s ABC123 forward tcp:27183 localabstract:scrcpy_0abcdef1",
     ]
 }
 
 /// `adb devices` that answers these device lines in turn, then keeps repeating the last.
-layer Waking(move answers: Vec<str>, move asked: Shared<Mutex<u64>>): bscrcpy.adb.Adb {
-    fn run(args: Vec<str>) -> str fails { bscrcpy.adb.AdbError } {
+layer Waking(move answers: Vec<str>, move asked: Shared<Mutex<u64>>): samtux.adb.Adb {
+    fn run(args: Vec<str>) -> str fails { samtux.adb.AdbError } {
         let n = asked.with_mutex { count => {
             count += 1
             count - 1
@@ -49,8 +49,8 @@ layer Waking(move answers: Vec<str>, move asked: Shared<Mutex<u64>>): bscrcpy.ad
 test "a phone that adb is still waking up is waited for" {
     let asked = Shared.new(Mutex.new<u64>(0))
     defer asked.release_mutex()
-    provide { std.sys.Clock.Test, std.sys.Stdio.Null, bscrcpy.notice.Notice.Terminal, Waking(["", "P\toffline", "P\tunauthorized", "P\tunauthorized", "P\tdevice"], asked.share()) } {
-        assert bscrcpy.adb.choose("")? == "P"
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, samtux.notice.Notice.Terminal, Waking(["", "P\toffline", "P\tunauthorized", "P\tunauthorized", "P\tdevice"], asked.share()) } {
+        assert samtux.adb.choose("")? == "P"
     }
     assert asked.with_mutex { n => n } == 5
 }
@@ -58,20 +58,20 @@ test "a phone that adb is still waking up is waited for" {
 test "a phone that never gets ready is given up on" {
     let asked = Shared.new(Mutex.new<u64>(0))
     defer asked.release_mutex()
-    provide { std.sys.Clock.Test, std.sys.Stdio.Null, bscrcpy.notice.Notice.Terminal, Waking(["P\tunauthorized"], asked.share()) } {
-        assert (try bscrcpy.adb.choose("")) is .Err(.Pick(.NotReady { .. }))
-        assert (try bscrcpy.adb.choose("other")) is .Err(.Pick(.NotFound(_)))
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, samtux.notice.Notice.Terminal, Waking(["P\tunauthorized"], asked.share()) } {
+        assert (try samtux.adb.choose("")) is .Err(.Pick(.NotReady { .. }))
+        assert (try samtux.adb.choose("other")) is .Err(.Pick(.NotFound(_)))
     }
 }
 
 test "server arguments" {
-    let args = std.text.join(bscrcpy.adb.server_args("S", 0x12, bscrcpy.adb.ServerOptions { max_size: 1280, stay_awake: true, control: false }), " ")
-    assert args.starts_with("-s S shell CLASSPATH=/data/local/tmp/bscrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.1 scid=00000012 ")
+    let args = std.text.join(samtux.adb.server_args("S", 0x12, samtux.adb.ServerOptions { max_size: 1280, stay_awake: true, control: false }), " ")
+    assert args.starts_with("-s S shell CLASSPATH=/data/local/tmp/samtux-server.jar app_process / com.genymobile.scrcpy.Server 5.1 scid=00000012 ")
     assert args.contains(" tunnel_forward=true video_codec=h264 audio=false max_size=1280")
     assert args.contains("control=false") && args.contains("stay_awake=true")
     assert !args.contains("max_fps")
-    let loud = std.text.join(bscrcpy.adb.server_args("S", 1, bscrcpy.adb.ServerOptions {
-        audio: .Some(bscrcpy.adb.AudioOptions { codec: .Aac, bit_rate: 64_000, dup: true }),
+    let loud = std.text.join(samtux.adb.server_args("S", 1, samtux.adb.ServerOptions {
+        audio: .Some(samtux.adb.AudioOptions { codec: .Aac, bit_rate: 64_000, dup: true }),
     }), " ")
     assert loud.contains(" audio_codec=aac audio_bit_rate=64000 audio_source=playback audio_dup=true")
     assert !loud.contains("audio=false")

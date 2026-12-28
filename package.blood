@@ -1,7 +1,7 @@
 Package {
-    name: "bscrcpy"
+    name: "samtux"
     version: "0.1.0"
-    entry: "bscrcpy.main"
+    entry: "samtux.main"
     ffi: Ffi {
         symbols: ["av_*", "avcodec_*", "avutil_version", "SDL_*", "swr_*", "swresample_version", "memcpy"]
         linux: Link { libs: ["avcodec", "avutil", "swresample", "SDL2"] }

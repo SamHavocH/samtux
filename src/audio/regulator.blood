@@ -4,7 +4,7 @@
 /// other slowly fills up or drains. Like the official client, this measures the average queue
 /// level and stretches or squeezes the sound by at most 2 % to steer it back to a target.
 /// All amounts are frames: one sample for each channel.
-namespace bscrcpy.audio
+namespace samtux.audio
 
 /// The server always captures at this rate, and everything is played at it.
 pub const RATE: u64 = 48_000

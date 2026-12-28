@@ -1,5 +1,5 @@
 /// Sound: FFmpeg decodes, libswresample converts, SDL2 plays. Raw pointers stay in this file.
-namespace bscrcpy.ffi
+namespace samtux.ffi
 
 priv const INIT_AUDIO: u32 = 0x10
 priv const AUDIO_F32: u16 = 0x8120
@@ -182,7 +182,7 @@ pub layer Sound.Native: Sound needs { AvSys, SwrSys, SdlSys, SdlAudioSys, std.Un
             errdefer free_frame(frame)
 
             // The name shown by the desktop's volume control.
-            let _ = SdlSys.set_hint(c"SDL_APP_NAME", c"bscrcpy")
+            let _ = SdlSys.set_hint(c"SDL_APP_NAME", c"samtux")
             if SdlAudioSys.init(INIT_AUDIO) < 0 { fail sound_failed() }
             errdefer SdlAudioSys.quit(INIT_AUDIO)
             let want = AudioSpec {

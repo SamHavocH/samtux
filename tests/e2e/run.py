@@ -17,9 +17,9 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-WORK = pathlib.Path(tempfile.mkdtemp(prefix="bscrcpy-e2e-"))
+WORK = pathlib.Path(tempfile.mkdtemp(prefix="samtux-e2e-"))
 PORT = "27998"
-PROGRAM = os.environ.get("BSCRCPY", ROOT / "build/bscrcpy")
+PROGRAM = os.environ.get("SAMTUX", ROOT / "build/samtux")
 
 
 def run(*args, **env):
@@ -49,7 +49,7 @@ def reconnecting():
 
 
 def buttons_and_claude(inject):
-    """Clicks every button, then uses the phone through `bscrcpy mcp` until the window closes."""
+    """Clicks every button, then uses the phone through `samtux mcp` until the window closes."""
     runtime = WORK / "runtime"
     runtime.mkdir(exist_ok=True)
     env = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "FAKE_ADB_DIR": str(WORK),
@@ -74,14 +74,14 @@ def buttons_and_claude(inject):
     hello = ask("initialize", protocolVersion="2025-06-18", capabilities={})
     mcp.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
     names = {t["name"] for t in ask("tools/list")["tools"]}
-    check("mcp introduces itself", hello["serverInfo"]["name"] == "bscrcpy" and "phone_tap" in names, (hello, names))
+    check("mcp introduces itself", hello["serverInfo"]["name"] == "samtux" and "phone_tap" in names, (hello, names))
     refused = [use("phone_screen"), use("phone_tap", x=1, y=1)]
     check("without a window Claude gets nothing", all(e and "not shared" in t for e, t in refused), refused)
 
     (WORK / "control.bin").unlink(missing_ok=True)
     window = subprocess.Popen([PROGRAM, "--adb", HERE / "fake_adb.py", "--port", PORT, "--decoder", "software"], cwd=ROOT,
                               env={**env, "LD_PRELOAD": str(inject), "INJECT_BUTTONS": "1"}, stderr=subprocess.PIPE)
-    allowed = runtime / "bscrcpy/allowed"
+    allowed = runtime / "samtux/allowed"
     for _ in range(100):  # the first picture comes before the clicks
         if allowed.exists():
             break

@@ -1,5 +1,5 @@
-/// `bscrcpy pair`: a QR code on the terminal, read by the phone's wireless debugging screen.
-namespace bscrcpy
+/// `samtux pair`: a QR code on the terminal, read by the phone's wireless debugging screen.
+namespace samtux
 
 priv const PAIR_PAUSE_NS: u64 = 500_000_000
 /// Three minutes to reach the right screen and point the camera.
@@ -16,32 +16,32 @@ priv fn secret(random: [u8]) -> str {
     out.into_str_lossy()
 }
 
-priv fn wireless_ready() -> Vec<str> from {} needs { bscrcpy.adb.Adb } fails { bscrcpy.adb.AdbError } {
+priv fn wireless_ready() -> Vec<str> from {} needs { samtux.adb.Adb } fails { samtux.adb.AdbError } {
     let out: Vec<str> = []
-    for d in bscrcpy.adb.parse_devices(bscrcpy.adb.Adb.run(["devices"])?) {
-        if d.state == "device" && bscrcpy.adb.is_wireless(d.serial) { out.push(d.serial.clone()) }
+    for d in samtux.adb.parse_devices(samtux.adb.Adb.run(["devices"])?) {
+        if d.state == "device" && samtux.adb.is_wireless(d.serial) { out.push(d.serial.clone()) }
     }
     out
 }
 
 /// Shows the code and pairs with whoever reads it. Answers what went wrong, if anything.
-priv fn pair(random: [u8]) -> Option<str> from {} needs { bscrcpy.adb.Adb, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let name = "bscrcpy-${secret(random[0..8])}"
+priv fn pair(random: [u8]) -> Option<str> from {} needs { samtux.adb.Adb, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let name = "samtux-${secret(random[0..8])}"
     let password = secret(random[8..24])
     try {
         // Also starts the adb server, which does the discovery.
-        let _ = bscrcpy.adb.Adb.run(["mdns", "check"])?
+        let _ = samtux.adb.Adb.run(["mdns", "check"])?
         let draw = std.sys.command("qrencode")
-        for a in ["-t", "ANSIUTF8", "-m", "2", bscrcpy.adb.pairing_text(name, password)] { std.sys.arg(mut draw, a) }
+        for a in ["-t", "ANSIUTF8", "-m", "2", samtux.adb.pairing_text(name, password)] { std.sys.arg(mut draw, a) }
         let code = std.sys.Process.run(draw) catch {
             std.sys.IoError { .. } => return .Some("could not run qrencode; install it with: sudo pacman -S qrencode"),
             std.sys.Nonzero { .. } => return .Some("qrencode failed"),
         }
         std.sys.Stdio.eprintln("${code.stdout}\n$HOW_TO")
         for _ in 0..PAIR_TRIES {
-            let services = bscrcpy.adb.parse_services(bscrcpy.adb.Adb.run(["mdns", "services"])?)
-            if bscrcpy.adb.pairing_address(services, name) is .Some(address) {
-                let said = bscrcpy.adb.Adb.run(["pair", address, password])?
+            let services = samtux.adb.parse_services(samtux.adb.Adb.run(["mdns", "services"])?)
+            if samtux.adb.pairing_address(services, name) is .Some(address) {
+                let said = samtux.adb.Adb.run(["pair", address, password])?
                 if !said.contains("Successfully paired") { return .Some("the phone refused: ${said.trim()}") }
                 std.sys.Stdio.eprintln("Paired. Connecting...")
                 return settle()?
@@ -50,15 +50,15 @@ priv fn pair(random: [u8]) -> Option<str> from {} needs { bscrcpy.adb.Adb, std.s
         }
         .Some("no phone read the code; check that both are on the same network and try again")
     } catch {
-        bscrcpy.adb.AdbError { command, detail } => .Some("adb $command: $detail"),
+        samtux.adb.AdbError { command, detail } => .Some("adb $command: $detail"),
     }
 }
 
 /// adb connects to a paired phone by itself; this only confirms it.
-priv fn settle() -> Option<str> from {} needs { bscrcpy.adb.Adb, std.sys.Clock, std.sys.Stdio } fails { bscrcpy.adb.AdbError } {
+priv fn settle() -> Option<str> from {} needs { samtux.adb.Adb, std.sys.Clock, std.sys.Stdio } fails { samtux.adb.AdbError } {
     for _ in 0..CONNECT_TRIES {
         if !wireless_ready()?.is_empty() {
-            std.sys.Stdio.eprintln("Ready: `bscrcpy` now works without the cable, and `bscrcpy watch` opens the window\nwhenever you turn wireless debugging on.")
+            std.sys.Stdio.eprintln("Ready: `samtux` now works without the cable, and `samtux watch` opens the window\nwhenever you turn wireless debugging on.")
             return .None
         }
         std.sys.Clock.sleep(std.time.nanos(PAIR_PAUSE_NS))

@@ -1,5 +1,5 @@
 /// Keyboard and mouse to control messages. Pure, except for what `Action` asks the caller to do.
-namespace bscrcpy.ui
+namespace samtux.ui
 
 priv const KEY_HOME: u32 = 3
 priv const KEY_BACK: u32 = 4
@@ -18,7 +18,7 @@ pub enum Action {
     Nothing
     Quit
     Redraw
-    Send { msg: bscrcpy.protocol.ControlMsg }
+    Send { msg: samtux.protocol.ControlMsg }
     /// Press and release, for buttons that have no "held" state here.
     Tap { keycode: u32 }
     /// Copy the desktop clipboard to the device and paste it there.
@@ -122,16 +122,16 @@ pub fn press(b: Button) -> Action {
     }
 }
 
-priv fn touch(action: bscrcpy.protocol.TouchAction, at: bscrcpy.protocol.Position) -> Action {
-    let up = action == bscrcpy.protocol.TouchAction.Up
-    let moving = action == bscrcpy.protocol.TouchAction.Move
-    Action.Send(bscrcpy.protocol.ControlMsg.Touch {
+priv fn touch(action: samtux.protocol.TouchAction, at: samtux.protocol.Position) -> Action {
+    let up = action == samtux.protocol.TouchAction.Up
+    let moving = action == samtux.protocol.TouchAction.Move
+    Action.Send(samtux.protocol.ControlMsg.Touch {
         action,
-        pointer: bscrcpy.protocol.POINTER_MOUSE,
+        pointer: samtux.protocol.POINTER_MOUSE,
         at,
         pressure: if up { 0.0 } else { 1.0 },
-        action_button: if moving { 0 } else { bscrcpy.protocol.BUTTON_PRIMARY },
-        buttons: if up { 0 } else { bscrcpy.protocol.BUTTON_PRIMARY },
+        action_button: if moving { 0 } else { samtux.protocol.BUTTON_PRIMARY },
+        buttons: if up { 0 } else { samtux.protocol.BUTTON_PRIMARY },
     })
 }
 
@@ -155,21 +155,21 @@ priv fn Input.key(mut i: Input, down: bool, repeat: bool, sym: u32, mods: u32) -
     }
     let .Some(keycode) = code else { return Action.Nothing }
     i.repeat = if repeat { i.repeat + 1 } else { 0 }
-    Action.Send(bscrcpy.protocol.ControlMsg.Keycode {
-        action: if down { bscrcpy.protocol.KeyAction.Down } else { bscrcpy.protocol.KeyAction.Up },
+    Action.Send(samtux.protocol.ControlMsg.Keycode {
+        action: if down { samtux.protocol.KeyAction.Down } else { samtux.protocol.KeyAction.Up },
         keycode, repeat: i.repeat, metastate: metastate(mods),
     })
 }
 
 /// Decides what `ev` does, given where the picture is drawn. `video` is the size of the picture
 /// on screen; the device ignores positions measured against an outdated size.
-pub fn Input.handle(mut i: Input, ev: InputEvent, at: bscrcpy.ffi.Rect, video: Size) -> Action {
+pub fn Input.handle(mut i: Input, ev: InputEvent, at: samtux.ffi.Rect, video: Size) -> Action {
     match ev {
         .Quit => Action.Quit,
         .Expose => Action.Redraw,
         .Leave => Action.Nothing,
         .ClipboardChanged => Action.SyncClipboard,
-        .Text(text) => Action.Send(bscrcpy.protocol.ControlMsg.Text(text.clone())),
+        .Text(text) => Action.Send(samtux.protocol.ControlMsg.Text(text.clone())),
         .Key { down, repeat, sym, mods } => i.key(down, repeat, sym, mods),
         .Motion { x, y, left_held: _ } => {
             i.x = x
@@ -188,8 +188,8 @@ pub fn Input.handle(mut i: Input, ev: InputEvent, at: bscrcpy.ffi.Rect, video: S
                     i.touching = down
                     touch(if down { .Down } else { .Up }, p)
                 }
-                .Right => Action.Send(bscrcpy.protocol.ControlMsg.BackOrScreenOn(
-                    if down { bscrcpy.protocol.KeyAction.Down } else { bscrcpy.protocol.KeyAction.Up },
+                .Right => Action.Send(samtux.protocol.ControlMsg.BackOrScreenOn(
+                    if down { samtux.protocol.KeyAction.Down } else { samtux.protocol.KeyAction.Up },
                 )),
                 .Middle => if down { Action.Tap(KEY_HOME) } else { Action.Nothing },
                 .Other => Action.Nothing,
@@ -197,7 +197,7 @@ pub fn Input.handle(mut i: Input, ev: InputEvent, at: bscrcpy.ffi.Rect, video: S
         }
         .Wheel { horizontal, vertical } => {
             let .Some(p) = to_video(i.x, i.y, at, video, false) else { return Action.Nothing }
-            Action.Send(bscrcpy.protocol.ControlMsg.Scroll { at: p, horizontal, vertical, buttons: 0 })
+            Action.Send(samtux.protocol.ControlMsg.Scroll { at: p, horizontal, vertical, buttons: 0 })
         }
     }
 }

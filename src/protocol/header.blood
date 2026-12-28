@@ -8,7 +8,7 @@
 ///      arrives whenever the capture restarts (rotation, for one)
 ///
 /// The audio socket carries only a codec id and media packets.
-namespace bscrcpy.protocol
+namespace samtux.protocol
 
 /// The scrcpy release whose private protocol this client speaks. The server refuses any other.
 pub const SERVER_VERSION: str = "5.1"

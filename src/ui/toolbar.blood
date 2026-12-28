@@ -1,5 +1,5 @@
 /// The strip of buttons beside the picture: where they are and how they look. Pure.
-namespace bscrcpy.ui
+namespace samtux.ui
 
 pub const BAR_WIDTH: i32 = 48
 priv const CELL: i32 = 46

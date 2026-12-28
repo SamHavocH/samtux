@@ -1,5 +1,5 @@
-/// `bscrcpy watch`: opens the window whenever a paired phone turns wireless debugging on.
-namespace bscrcpy
+/// `samtux watch`: opens the window whenever a paired phone turns wireless debugging on.
+namespace samtux
 
 /// A list this old is taken as settled; phones flicker while they connect.
 priv const SETTLE_NS: u64 = 700_000_000
@@ -7,30 +7,30 @@ priv const RETRY_NS: u64 = 3_000_000_000
 
 priv enum WatchError {
     Io { error: std.sys.IoError }
-    Track { error: bscrcpy.adb.TrackError }
+    Track { error: samtux.adb.TrackError }
 }
 
 /// Runs until killed. `again` is the command line that mirrors, without `--serial`.
-priv fn watch(adb_port: u16, again: Vec<str>) needs { bscrcpy.adb.Adb, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let arrivals = bscrcpy.adb.Arrivals.new()
+priv fn watch(adb_port: u16, again: Vec<str>) needs { samtux.adb.Adb, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let arrivals = samtux.adb.Arrivals.new()
     let complained = false
-    std.sys.Stdio.eprintln("bscrcpy: waiting for a phone to turn wireless debugging on")
+    std.sys.Stdio.eprintln("samtux: waiting for a phone to turn wireless debugging on")
     while true {
-        match try bscrcpy.adb.Adb.run(["start-server"]) {
+        match try samtux.adb.Adb.run(["start-server"]) {
             .Ok(_) => match try follow(adb_port, mut arrivals, again) {
                 .Ok(_) => complained = false,
                 .Err(e) => {
                     if !complained {
                         std.sys.Stdio.eprintln(match e {
-                            .Io(io) => "bscrcpy: adb server: $io",
-                            .Track(t) => "bscrcpy: adb server: $t",
+                            .Io(io) => "samtux: adb server: $io",
+                            .Track(t) => "samtux: adb server: $t",
                         })
                     }
                     complained = true
                 }
             },
             .Err(e) => {
-                if !complained { std.sys.Stdio.eprintln("bscrcpy: adb ${e.command}: ${e.detail}") }
+                if !complained { std.sys.Stdio.eprintln("samtux: adb ${e.command}: ${e.detail}") }
                 complained = true
             }
         }
@@ -39,12 +39,12 @@ priv fn watch(adb_port: u16, again: Vec<str>) needs { bscrcpy.adb.Adb, std.sys.N
 }
 
 /// One connection to the adb server, until it hangs up.
-priv fn follow(adb_port: u16, mut arrivals: bscrcpy.adb.Arrivals, again: Vec<str>) needs { bscrcpy.adb.Adb, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { WatchError } {
+priv fn follow(adb_port: u16, mut arrivals: samtux.adb.Arrivals, again: Vec<str>) needs { samtux.adb.Adb, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { WatchError } {
     try {
         let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(adb_port), .None)?
         defer std.sys.Net.close_quiet(move fd)
         let hello = std.bytes.Bytes.new()
-        hello.push_str(bscrcpy.adb.TRACK_REQUEST)
+        hello.push_str(samtux.adb.TRACK_REQUEST)
         std.sys.Net.send(fd, hello)?
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
@@ -73,8 +73,8 @@ priv fn follow(adb_port: u16, mut arrivals: bscrcpy.adb.Arrivals, again: Vec<str
             chunk.clear()
             if std.sys.Net.recv_upto(fd, mut chunk, 65_536)? == 0 { return }
             inbox.push_bytes(chunk)
-            while (bscrcpy.adb.take_listing(mut inbox, mut is_open) catch { e => fail WatchError.Track(e) }) is .Some(listing) {
-                arrivals.see(bscrcpy.adb.parse_devices(listing))
+            while (samtux.adb.take_listing(mut inbox, mut is_open) catch { e => fail WatchError.Track(e) }) is .Some(listing) {
+                arrivals.see(samtux.adb.parse_devices(listing))
                 unsettled = true
             }
         }
@@ -86,14 +86,14 @@ priv fn follow(adb_port: u16, mut arrivals: bscrcpy.adb.Arrivals, again: Vec<str
 
 /// Mirrors in a process of its own and waits for it, so that nothing there can stop the watch.
 /// Answers whether the person closed the window, as opposed to the phone going away.
-priv fn open_window(serial: str, again: Vec<str>) -> bool needs { bscrcpy.adb.Adb, std.sys.Process, std.sys.Stdio } {
+priv fn open_window(serial: str, again: Vec<str>) -> bool needs { samtux.adb.Adb, std.sys.Process, std.sys.Stdio } {
     // The button was just tapped only if the screen is on. A phone that comes back to the network
     // on its own, asleep in a pocket, opens nothing.
-    match try bscrcpy.adb.Adb.run(["-s", serial.clone(), "shell", "dumpsys", "power"]) {
+    match try samtux.adb.Adb.run(["-s", serial.clone(), "shell", "dumpsys", "power"]) {
         .Ok(state) => if !state.contains("mWakefulness=Awake") { return false },
         .Err(_) => return false,
     }
-    std.sys.Stdio.eprintln("bscrcpy: opening $serial")
+    std.sys.Stdio.eprintln("samtux: opening $serial")
     try {
         let cmd = std.sys.command(std.sys.Process.self_path()?)
         for a in again { std.sys.arg(mut cmd, a) }
@@ -106,7 +106,7 @@ priv fn open_window(serial: str, again: Vec<str>) -> bool needs { bscrcpy.adb.Ad
         std.sys.IoChild.wait(move child)? is .Code(0)
     } catch {
         std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("bscrcpy: could not open the window: $kind $path")
+            std.sys.Stdio.eprintln("samtux: could not open the window: $kind $path")
             false
         }
     }

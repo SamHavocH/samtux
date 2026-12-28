@@ -1,5 +1,5 @@
 /// Encoded audio packets in, sound out.
-namespace bscrcpy.audio
+namespace samtux.audio
 
 @derive(Copy)
 pub struct Stats {
@@ -12,13 +12,13 @@ pub struct Stats {
 }
 
 pub linear struct Player {
-    priv speaker: bscrcpy.ffi.Speaker
+    priv speaker: samtux.ffi.Speaker
     priv regulator: Regulator
     pub stats: Stats
 }
 
 /// The FFmpeg decoder for a codec.
-pub fn decoder_name(c: bscrcpy.protocol.AudioCodec) -> str {
+pub fn decoder_name(c: samtux.protocol.AudioCodec) -> str {
     match c {
         .Opus => "opus",
         .Aac => "aac",
@@ -28,31 +28,31 @@ pub fn decoder_name(c: bscrcpy.protocol.AudioCodec) -> str {
 }
 
 /// FLAC comes in blocks of 85 ms, which a shorter delay cannot bridge.
-pub fn default_buffer_ms(c: bscrcpy.protocol.AudioCodec) -> u64 {
+pub fn default_buffer_ms(c: samtux.protocol.AudioCodec) -> u64 {
     if c is .Flac { 120 } else { 50 }
 }
 
-pub fn Player.open(codec: bscrcpy.protocol.AudioCodec, buffer_ms: u64) -> Player from {} needs { bscrcpy.ffi.Sound } fails { bscrcpy.ffi.SoundError } {
-    let speaker = bscrcpy.ffi.Sound.open(decoder_name(codec))?
+pub fn Player.open(codec: samtux.protocol.AudioCodec, buffer_ms: u64) -> Player from {} needs { samtux.ffi.Sound } fails { samtux.ffi.SoundError } {
+    let speaker = samtux.ffi.Sound.open(decoder_name(codec))?
     Player {
         speaker: move speaker, regulator: Regulator.new(buffer_ms * RATE / 1000),
         stats: Stats { packets: 0, played: 0, dropped: 0, gaps: 0 },
     }
 }
 
-pub fn Player.feed(mut p: Player, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { bscrcpy.ffi.Sound } fails { bscrcpy.ffi.SoundError } {
+pub fn Player.feed(mut p: Player, media: samtux.protocol.MediaHeader, payload: [u8]) needs { samtux.ffi.Sound } fails { samtux.ffi.SoundError } {
     // Rate and channels are fixed by the protocol, so the codec's own header adds nothing.
     if media.is_config { return }
     p.stats.packets += 1
-    bscrcpy.ffi.Sound.send(mut p.speaker, payload, media.pts_us)?
-    while bscrcpy.ffi.Sound.receive(mut p.speaker)? is .Some(block) {
-        let queued = bscrcpy.ffi.Sound.queued(p.speaker)
+    samtux.ffi.Sound.send(mut p.speaker, payload, media.pts_us)?
+    while samtux.ffi.Sound.receive(mut p.speaker)? is .Some(block) {
+        let queued = samtux.ffi.Sound.queued(p.speaker)
         if queued == 0 && p.stats.played > 0 { p.stats.gaps += 1 }
         let plan = p.regulator.plan(queued, block.input, block.output)
-        bscrcpy.ffi.Sound.play(mut p.speaker, plan.silence, plan.keep)?
+        samtux.ffi.Sound.play(mut p.speaker, plan.silence, plan.keep)?
         p.stats.played += plan.keep
         p.stats.dropped += block.output - plan.keep
-        if plan.correction is .Some(delta) { bscrcpy.ffi.Sound.stretch(mut p.speaker, delta, SPREAD) }
+        if plan.correction is .Some(delta) { samtux.ffi.Sound.stretch(mut p.speaker, delta, SPREAD) }
     }
 }
 
@@ -62,7 +62,7 @@ pub fn Stats.text(s: Stats) -> str {
     "${tenths / 10}.${tenths % 10} s of sound, ${s.dropped * 1000 / RATE} ms dropped, ${s.gaps} gaps"
 }
 
-pub fn Player.close(move p: Player) needs { bscrcpy.ffi.Sound } {
+pub fn Player.close(move p: Player) needs { samtux.ffi.Sound } {
     let Player { speaker, regulator: _, stats: _ } = move p
-    bscrcpy.ffi.Sound.close(move speaker)
+    samtux.ffi.Sound.close(move speaker)
 }

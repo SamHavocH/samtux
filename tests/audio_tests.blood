@@ -1,5 +1,5 @@
 /// The latency regulator against a simulated phone and sound card.
-namespace bscrcpy.audio_tests
+namespace samtux.audio_tests
 
 priv const TARGET: u64 = 2_400
 
@@ -16,7 +16,7 @@ priv struct Outcome {
 /// Two minutes of 20 ms blocks into a card that takes 10 ms at a time. The phone's clock is off by
 /// `ppm`, and every block arrives up to `jitter` microseconds late.
 priv fn simulate(ppm: i64, jitter: u64) -> Outcome {
-    let r = bscrcpy.audio.Regulator.new(TARGET)
+    let r = samtux.audio.Regulator.new(TARGET)
     let o = Outcome { gaps: 0, low: 1_000_000, high: 0, dropped: 0 }
     let queued: u64 = 0
     let correction: i64 = 0
@@ -30,8 +30,8 @@ priv fn simulate(ppm: i64, jitter: u64) -> Outcome {
         let arrival = next_block + blocks * 7_919 % (jitter + 1)
         if arrival <= next_pull {
             owed += 960 * correction
-            let extra = owed / bscrcpy.audio.SPREAD.to_i64()
-            owed -= extra * bscrcpy.audio.SPREAD.to_i64()
+            let extra = owed / samtux.audio.SPREAD.to_i64()
+            owed -= extra * samtux.audio.SPREAD.to_i64()
             let output = (960 + extra).to_u64()
             let p = r.plan(queued, 960, output)
             queued += p.silence + p.keep
@@ -53,13 +53,13 @@ priv fn simulate(ppm: i64, jitter: u64) -> Outcome {
 }
 
 test "the first block is padded up to the target" {
-    let r = bscrcpy.audio.Regulator.new(TARGET)
+    let r = samtux.audio.Regulator.new(TARGET)
     let p = r.plan(0, 960, 960)
     assert p.silence == 1_440 && p.keep == 960
 }
 
 test "a flood is cut at the ceiling" {
-    let r = bscrcpy.audio.Regulator.new(TARGET)
+    let r = samtux.audio.Regulator.new(TARGET)
     let queued: u64 = 0
     for _ in 0..50 {
         let p = r.plan(queued, 960, 960)

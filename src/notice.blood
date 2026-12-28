@@ -1,5 +1,5 @@
 /// What the program tells the person: on the terminal, and on the desktop when there is none to see.
-namespace bscrcpy.notice
+namespace samtux.notice
 
 pub enum Message {
     NoPhone
@@ -43,16 +43,16 @@ pub fn portuguese(m: Message) -> str {
 
 /// Only the terminal.
 pub layer Notice.Terminal: Notice needs { std.sys.Stdio } {
-    fn tell(m: Message) { std.sys.Stdio.eprintln("bscrcpy: ${english(m)}") }
+    fn tell(m: Message) { std.sys.Stdio.eprintln("samtux: ${english(m)}") }
 }
 
 /// The terminal and the desktop's notifications. `tag` makes each one replace the one before.
 pub layer Notice.Desktop(is_portuguese: bool, move tag: str): Notice needs { std.sys.Stdio, std.sys.Process } {
     fn tell(m: Message) {
-        std.sys.Stdio.eprintln("bscrcpy: ${english(m)}")
+        std.sys.Stdio.eprintln("samtux: ${english(m)}")
         let text = if is_portuguese { portuguese(m) } else { english(m) }
         let cmd = std.sys.command("notify-send")
-        for a in ["-a", "bscrcpy", "-i", "bscrcpy", "-h", "string:x-canonical-private-synchronous:$tag", "-h", "string:x-dunst-stack-tag:$tag", "--", "bscrcpy", text] {
+        for a in ["-a", "samtux", "-i", "samtux", "-h", "string:x-canonical-private-synchronous:$tag", "-h", "string:x-dunst-stack-tag:$tag", "--", "samtux", text] {
             std.sys.arg(mut cmd, a)
         }
         std.sys.timeout(mut cmd, 2_000_000_000)

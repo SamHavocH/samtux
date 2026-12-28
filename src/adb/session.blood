@@ -1,7 +1,7 @@
 /// Life of the remote server: push it, open the tunnel, start it, connect, and take it all down.
-namespace bscrcpy.adb
+namespace samtux.adb
 
-pub const DEVICE_SERVER_PATH: str = "/data/local/tmp/bscrcpy-server.jar"
+pub const DEVICE_SERVER_PATH: str = "/data/local/tmp/samtux-server.jar"
 
 priv const CONNECT_ATTEMPTS: u64 = 100
 priv const CONNECT_PAUSE_NS: u64 = 100_000_000
@@ -9,7 +9,7 @@ priv const CONNECT_PAUSE_NS: u64 = 100_000_000
 /// How the device sends its sound.
 @derive(Copy)
 pub struct AudioOptions {
-    pub codec: bscrcpy.protocol.AudioCodec = bscrcpy.protocol.AudioCodec.Opus
+    pub codec: samtux.protocol.AudioCodec = samtux.protocol.AudioCodec.Opus
     pub bit_rate: u64 = 0
     /// Keep playing on the device too (Android 13); apps may opt out of this kind of capture.
     pub dup: bool = false
@@ -18,7 +18,7 @@ pub struct AudioOptions {
 /// What the remote server is asked to do. Zero means "let the server decide".
 @derive(Copy)
 pub struct ServerOptions {
-    pub codec: bscrcpy.protocol.VideoCodec = bscrcpy.protocol.VideoCodec.H264
+    pub codec: samtux.protocol.VideoCodec = samtux.protocol.VideoCodec.H264
     pub max_size: u64 = 0
     pub max_fps: u64 = 0
     pub bit_rate: u64 = 0
@@ -51,7 +51,7 @@ pub fn server_args(serial: str, scid: u32, o: ServerOptions) -> Vec<str> {
     let hex = socket_name(scid).replace("scrcpy_", "")
     let args: Vec<str> = [
         "-s", serial.clone(), "shell", "CLASSPATH=$DEVICE_SERVER_PATH", "app_process", "/",
-        "com.genymobile.scrcpy.Server", bscrcpy.protocol.SERVER_VERSION.clone(),
+        "com.genymobile.scrcpy.Server", samtux.protocol.SERVER_VERSION.clone(),
         "scid=$hex", "log_level=info", "tunnel_forward=true",
         "video_codec=${o.codec.name()}",
     ]
@@ -83,7 +83,7 @@ priv fn patience(e: PickError) -> u64 {
 }
 
 /// The serial of the device to use, waiting for it to become ready.
-pub fn choose(wanted: str) -> str from {} needs { Adb, std.sys.Clock, bscrcpy.notice.Notice } fails { SessionError } {
+pub fn choose(wanted: str) -> str from {} needs { Adb, std.sys.Clock, samtux.notice.Notice } fails { SessionError } {
     let tries: u64 = 0
     let told = ""
     loop {
@@ -94,7 +94,7 @@ pub fn choose(wanted: str) -> str from {} needs { Adb, std.sys.Clock, bscrcpy.no
                 if tries >= patience(e) { fail SessionError.Pick(e.clone()) }
                 let state = if e is .NotReady { state, .. } { state.clone() } else { "missing" }
                 if state != told {
-                    bscrcpy.notice.Notice.tell(match state {
+                    samtux.notice.Notice.tell(match state {
                         "missing" => .NoPhone,
                         "unauthorized" => .Authorize,
                         _ => .Waiting(state.clone()),
@@ -119,7 +119,7 @@ pub struct Link {
 
 /// `connect`, trying again when adb was still listing a connection that had died: finding out is
 /// what makes adb drop it.
-pub fn Link.connect_first(mut l: Link, wanted: str) -> Session needs { Adb, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, bscrcpy.notice.Notice } fails { SessionError } {
+pub fn Link.connect_first(mut l: Link, wanted: str) -> Session needs { Adb, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, samtux.notice.Notice } fails { SessionError } {
     for _ in 0..2u64 {
         match move (try l.connect()) {
             .Ok(session) => return move session,

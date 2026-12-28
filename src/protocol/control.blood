@@ -1,5 +1,5 @@
 /// Client-to-device control messages and the device's replies (scrcpy 5.1). Pure.
-namespace bscrcpy.protocol
+namespace samtux.protocol
 
 pub const POINTER_MOUSE: u64 = 0xffff_ffff_ffff_ffff
 /// The official client caps a whole control message at 256 KiB.

@@ -1,5 +1,5 @@
 /// Window geometry and the decoding of raw SDL events. Pure.
-namespace bscrcpy.ui
+namespace samtux.ui
 
 @derive(Copy, Eq, Show)
 pub enum MouseButton {
@@ -79,17 +79,17 @@ pub struct Size {
 }
 
 /// The largest centred rectangle with the video's shape that fits in the window.
-pub fn fit(video: Size, window: Size) -> bscrcpy.ffi.Rect requires video.width > 0 && video.height > 0 {
+pub fn fit(video: Size, window: Size) -> samtux.ffi.Rect requires video.width > 0 && video.height > 0 {
     let vw = video.width.to_i64()
     let vh = video.height.to_i64()
     let ww = std.num.max(window.width.to_i64(), 1)
     let wh = std.num.max(window.height.to_i64(), 1)
     let (w, h) = if ww * vh > wh * vw { (std.num.max(wh * vw / vh, 1), wh) } else { (ww, std.num.max(ww * vh / vw, 1)) }
-    bscrcpy.ffi.Rect { x: ((ww - w) / 2).to_i32(), y: ((wh - h) / 2).to_i32(), w: w.to_i32(), h: h.to_i32() }
+    samtux.ffi.Rect { x: ((ww - w) / 2).to_i32(), y: ((wh - h) / 2).to_i32(), w: w.to_i32(), h: h.to_i32() }
 }
 
 /// First window size for a video: actual size, or shrunk to 90% of the free screen area.
-pub fn initial_size(video: Size, usable: Option<bscrcpy.ffi.Rect>) -> Size requires video.width > 0 && video.height > 0 {
+pub fn initial_size(video: Size, usable: Option<samtux.ffi.Rect>) -> Size requires video.width > 0 && video.height > 0 {
     let .Some(area) = usable else { return video }
     let room = Size { width: area.w / 10 * 9, height: area.h / 10 * 9 }
     if room.width <= 0 || room.height <= 0 || (video.width <= room.width && video.height <= room.height) { return video }
@@ -107,13 +107,13 @@ pub fn resized(old_video: Size, window: Size, new_video: Size) -> Size requires 
 
 /// A window point in video pixels. Outside the picture it is `.None`, or the nearest edge pixel
 /// when `clamped`, so that a drag can leave the picture.
-pub fn to_video(x: i32, y: i32, at: bscrcpy.ffi.Rect, video: Size, clamped: bool) -> Option<bscrcpy.protocol.Position> {
+pub fn to_video(x: i32, y: i32, at: samtux.ffi.Rect, video: Size, clamped: bool) -> Option<samtux.protocol.Position> {
     if at.w <= 0 || at.h <= 0 { return .None }
     let inside = x >= at.x && y >= at.y && x < at.x + at.w && y < at.y + at.h
     if !inside && !clamped { return .None }
     let px = std.num.clamp((x - at.x).to_i64(), 0, at.w.to_i64() - 1)
     let py = std.num.clamp((y - at.y).to_i64(), 0, at.h.to_i64() - 1)
-    .Some(bscrcpy.protocol.Position {
+    .Some(samtux.protocol.Position {
         x: (px * video.width.to_i64() / at.w.to_i64()).to_i32(),
         y: (py * video.height.to_i64() / at.h.to_i64()).to_i32(),
         width: video.width.to_u16(),

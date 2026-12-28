@@ -1,5 +1,5 @@
 /// The mirroring loop: one thread waits on the sockets and the window in turn.
-namespace bscrcpy
+namespace samtux
 
 priv const CONNECTION_REFUSED: i32 = 111
 priv const VIDEO_TOKEN: u64 = 1
@@ -11,7 +11,7 @@ priv const CUT_SHORT: str = "connection lost in the middle of a packet"
 priv const READ_MAX: u64 = 1_048_576
 
 pub struct MirrorOptions {
-    pub backend: bscrcpy.decoder.Backend = bscrcpy.decoder.Backend.Auto
+    pub backend: samtux.decoder.Backend = samtux.decoder.Backend.Auto
     pub screen_off: bool = false
     /// Save the first picture (binary PPM) and stop. Empty means mirror normally.
     pub screenshot: str = ""
@@ -22,20 +22,20 @@ pub struct MirrorOptions {
     /// The strip of buttons beside the picture.
     pub toolbar: bool = true
     pub is_portuguese: bool = false
-    /// Where `bscrcpy mcp` looks for the window that lets it in; empty for nowhere.
+    /// Where `samtux mcp` looks for the window that lets it in; empty for nowhere.
     pub agent_dir: str = ""
 }
 
 /// Why mirroring ended early.
 pub enum MirrorError {
-    Protocol { error: bscrcpy.protocol.ProtocolError }
-    Codec { error: bscrcpy.ffi.CodecError }
-    Screen { error: bscrcpy.ffi.ScreenError }
+    Protocol { error: samtux.protocol.ProtocolError }
+    Codec { error: samtux.ffi.CodecError }
+    Screen { error: samtux.ffi.ScreenError }
     Io { error: std.sys.IoError }
 }
 
 /// `Demuxer.next` with its failure in this module's terms.
-priv fn next_event(mut demux: bscrcpy.protocol.Demuxer) -> Option<bscrcpy.protocol.Event> fails { MirrorError } {
+priv fn next_event(mut demux: samtux.protocol.Demuxer) -> Option<samtux.protocol.Event> fails { MirrorError } {
     demux.next() catch { e => fail MirrorError.Protocol(e) }
 }
 
@@ -52,7 +52,7 @@ priv struct Stats {
 
 priv fn Stats.new() -> Stats { Stats { packets: 0, pictures: 0, keys: 0, bytes: 0, first_pts: .None, last_pts: 0 } }
 
-priv fn Stats.add(mut s: Stats, m: bscrcpy.protocol.MediaHeader) {
+priv fn Stats.add(mut s: Stats, m: samtux.protocol.MediaHeader) {
     if m.is_config { return }
     s.packets += 1
     s.bytes += m.size.to_u64()
@@ -70,7 +70,7 @@ priv fn Stats.text(s: Stats) -> str {
     "${s.packets} frames, ${s.keys} key, ${s.bytes / 1024} KiB, ${tenths / 10}.${tenths % 10} fps"
 }
 
-priv fn send(control: Option<std.os.Fd>, m: bscrcpy.protocol.ControlMsg) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn send(control: Option<std.os.Fd>, m: samtux.protocol.ControlMsg) needs { std.sys.Net } fails { std.sys.IoError } {
     if control is .Some(fd) {
         let out = std.bytes.Bytes.new()
         m.write(mut out)
@@ -81,7 +81,7 @@ priv fn send(control: Option<std.os.Fd>, m: bscrcpy.protocol.ControlMsg) needs {
 /// Prints what the video stream carries without decoding it, until it ends or `limit` frames.
 pub fn probe(video: std.os.Fd, limit: u64) needs { std.sys.Net, std.sys.Stdio } fails { MirrorError } {
     try {
-        let demux = bscrcpy.protocol.Demuxer.new()
+        let demux = samtux.protocol.Demuxer.new()
         let chunk = std.bytes.Bytes.new()
         let stats = Stats.new()
         loop {
@@ -114,11 +114,11 @@ pub fn probe(video: std.os.Fd, limit: u64) needs { std.sys.Net, std.sys.Stdio } 
 
 /// Everything the loop changes as it runs.
 priv linear struct Mirror {
-    display: bscrcpy.ffi.Display
-    decoder: bscrcpy.decoder.VideoDecoder
+    display: samtux.ffi.Display
+    decoder: samtux.decoder.VideoDecoder
     /// The picture on screen; `.None` until the first one.
-    shown: Option<bscrcpy.ui.Size>
-    input: bscrcpy.ui.Input
+    shown: Option<samtux.ui.Size>
+    input: samtux.ui.Input
     /// Last text both clipboards agree on, so that a sync does not echo back.
     clipboard: str
     sequence: u64
@@ -135,10 +135,10 @@ priv linear struct Mirror {
     address: Option<std.sys.SocketAddr>
     toolbar: bool
     is_portuguese: bool
-    hover: Option<bscrcpy.ui.Button>
+    hover: Option<samtux.ui.Button>
     /// What the strip on screen was drawn from.
-    drawn: Option<bscrcpy.ui.BarLook>
-    gate: bscrcpy.agent.Gate
+    drawn: Option<samtux.ui.BarLook>
+    gate: samtux.agent.Gate
     serial: str
 }
 
@@ -163,118 +163,118 @@ priv const QUIET_MUTE_NS: u64 = 15_000_000_000
 /// Sessions in a row that may end without a single picture.
 priv const BARREN_MAX: u64 = 3
 
-priv fn Mirror.close(move m: Mirror) needs { std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } {
+priv fn Mirror.close(move m: Mirror) needs { std.sys.Fs, samtux.ffi.Codec, samtux.ffi.Screen } {
     let Mirror { display, decoder, shown: _, input: _, clipboard: _, sequence: _, screen_on: _, dirty: _, stats: _, title: _, faded: _, closed: _, is_told: _, address: _, toolbar: _, is_portuguese: _, hover: _, drawn: _, gate, serial: _ } = move m
     let _ = gate.shut()
     decoder.close()
-    bscrcpy.ffi.Screen.close(move display)
+    samtux.ffi.Screen.close(move display)
 }
 
-priv fn Mirror.set_faded(mut m: Mirror, faded: bool) needs { bscrcpy.ffi.Screen } {
+priv fn Mirror.set_faded(mut m: Mirror, faded: bool) needs { samtux.ffi.Screen } {
     m.faded = faded
     m.dirty = true
     m.name_window()
 }
 
 /// The title says what is going on, or what the button under the pointer does.
-priv fn Mirror.name_window(m: Mirror) needs { bscrcpy.ffi.Screen } {
+priv fn Mirror.name_window(m: Mirror) needs { samtux.ffi.Screen } {
     let title = m.title.clone()
     if m.hover is .Some(b) {
-        title = "$title: ${bscrcpy.ui.button_name(b, m.look(1), m.is_portuguese)}"
+        title = "$title: ${samtux.ui.button_name(b, m.look(1), m.is_portuguese)}"
     } else if m.faded {
         title = "$title (...)"
     } else if m.gate.is_open {
         title = "$title + Claude"
     }
-    bscrcpy.ffi.Screen.set_title(m.display, title)
+    samtux.ffi.Screen.set_title(m.display, title)
 }
 
-priv fn Mirror.look(m: Mirror, height: i32) -> bscrcpy.ui.BarLook {
-    bscrcpy.ui.BarLook { height, hover: m.hover, claude_on: m.gate.is_open, screen_on: m.screen_on }
+priv fn Mirror.look(m: Mirror, height: i32) -> samtux.ui.BarLook {
+    samtux.ui.BarLook { height, hover: m.hover, claude_on: m.gate.is_open, screen_on: m.screen_on }
 }
 
-priv fn Mirror.window(m: Mirror) -> bscrcpy.ui.Size needs { bscrcpy.ffi.Screen } {
-    let (width, height) = bscrcpy.ffi.Screen.size(m.display)
-    bscrcpy.ui.Size { width, height }
+priv fn Mirror.window(m: Mirror) -> samtux.ui.Size needs { samtux.ffi.Screen } {
+    let (width, height) = samtux.ffi.Screen.size(m.display)
+    samtux.ui.Size { width, height }
 }
 
 /// The part of `window` left for the picture.
-priv fn Mirror.room(m: Mirror, window: bscrcpy.ui.Size) -> bscrcpy.ui.Size {
-    if m.toolbar { bscrcpy.ui.Size { width: window.width - bscrcpy.ui.bar_width(window), height: window.height } } else { window }
+priv fn Mirror.room(m: Mirror, window: samtux.ui.Size) -> samtux.ui.Size {
+    if m.toolbar { samtux.ui.Size { width: window.width - samtux.ui.bar_width(window), height: window.height } } else { window }
 }
 
 /// Paints the window, and first the buttons if they changed.
-priv fn Mirror.draw(mut m: Mirror) needs { bscrcpy.ffi.Screen } fails { bscrcpy.ffi.ScreenError } {
+priv fn Mirror.draw(mut m: Mirror) needs { samtux.ffi.Screen } fails { samtux.ffi.ScreenError } {
     let window = m.window()
     if m.toolbar && window.height > 0 {
-        let width = bscrcpy.ui.bar_width(window)
+        let width = samtux.ui.bar_width(window)
         let look = m.look(if width > 0 { window.height } else { 0 })
         if m.drawn != .Some(look) {
             if look.height > 0 {
-                bscrcpy.ffi.Screen.set_bar(mut m.display, width, look.height, bscrcpy.ui.draw_bar(look))?
+                samtux.ffi.Screen.set_bar(mut m.display, width, look.height, samtux.ui.draw_bar(look))?
             } else {
-                bscrcpy.ffi.Screen.set_bar(mut m.display, 0, 0, [])?
+                samtux.ffi.Screen.set_bar(mut m.display, 0, 0, [])?
             }
             m.drawn = .Some(look)
         }
     }
-    bscrcpy.ffi.Screen.draw(m.display, m.area(), m.faded)?
+    samtux.ffi.Screen.draw(m.display, m.area(), m.faded)?
     m.dirty = false
 }
 
 /// Lets Claude in or out.
-priv fn Mirror.toggle_claude(mut m: Mirror, control: Option<std.os.Fd>) needs { bscrcpy.ffi.Screen, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn Mirror.toggle_claude(mut m: Mirror, control: Option<std.os.Fd>) needs { samtux.ffi.Screen, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if m.gate.is_open {
         for msg in m.gate.shut() { send(control, msg)? }
     } else if control is .Some(_) && m.shown is .Some(video) {
-        if !m.gate.open(m.serial, video) { std.sys.Stdio.eprintln("bscrcpy: cannot let Claude in: XDG_RUNTIME_DIR is not usable") }
+        if !m.gate.open(m.serial, video) { std.sys.Stdio.eprintln("samtux: cannot let Claude in: XDG_RUNTIME_DIR is not usable") }
     }
     m.dirty = true
     m.name_window()
 }
 
-priv fn Mirror.area(m: Mirror) -> bscrcpy.ffi.Rect needs { bscrcpy.ffi.Screen } {
-    bscrcpy.ui.fit(m.shown ?? bscrcpy.ui.Size { width: 1, height: 1 }, m.room(m.window()))
+priv fn Mirror.area(m: Mirror) -> samtux.ffi.Rect needs { samtux.ffi.Screen } {
+    samtux.ui.fit(m.shown ?? samtux.ui.Size { width: 1, height: 1 }, m.room(m.window()))
 }
 
 /// Decodes one packet and uploads what came out, following a rotation with the window.
-priv fn Mirror.packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { std.sys.Fs, std.sys.Process, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
+priv fn Mirror.packet(mut m: Mirror, media: samtux.protocol.MediaHeader, payload: [u8]) needs { std.sys.Fs, std.sys.Process, samtux.ffi.Codec, samtux.ffi.Screen } fails { MirrorError } {
     m.stats.add(media)
     try {
         m.show_packet(media, payload)?
     } catch {
-        bscrcpy.ffi.ScreenError { what, detail } => fail MirrorError.Screen(bscrcpy.ffi.ScreenError { what, detail }),
+        samtux.ffi.ScreenError { what, detail } => fail MirrorError.Screen(samtux.ffi.ScreenError { what, detail }),
         e => fail MirrorError.Codec(e),
     }
 }
 
-priv fn Mirror.show_packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { std.sys.Fs, std.sys.Process, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { bscrcpy.ffi.CodecError, bscrcpy.ffi.ScreenError } {
+priv fn Mirror.show_packet(mut m: Mirror, media: samtux.protocol.MediaHeader, payload: [u8]) needs { std.sys.Fs, std.sys.Process, samtux.ffi.Codec, samtux.ffi.Screen } fails { samtux.ffi.CodecError, samtux.ffi.ScreenError } {
     m.decoder.feed(media, payload)?
     while m.decoder.next_picture()? is .Some(p) {
-        let size = bscrcpy.ui.Size { width: p.width, height: p.height }
+        let size = samtux.ui.Size { width: p.width, height: p.height }
         if m.shown is .Some(old) && old != size {
             let window = m.window()
             let room = m.room(window)
-            let next = bscrcpy.ui.resized(old, room, size)
-            bscrcpy.ffi.Screen.resize(m.display, next.width + window.width - room.width, next.height)
+            let next = samtux.ui.resized(old, room, size)
+            samtux.ffi.Screen.resize(m.display, next.width + window.width - room.width, next.height)
         }
         let is_new_size = m.shown != .Some(size)
         m.shown = .Some(size)
         if is_new_size && m.gate.is_open { let _ = m.gate.open(m.serial, size) }
         m.stats.pictures += 1
         if m.faded { m.set_faded(false) }
-        bscrcpy.ffi.Screen.upload(mut m.display, m.decoder.handle)?
+        samtux.ffi.Screen.upload(mut m.display, m.decoder.handle)?
         m.dirty = true
     }
 }
 
 /// Handles every waiting window event. False means the user closed the window.
-priv fn Mirror.events(mut m: Mirror, control: Option<std.os.Fd>) -> bool needs { bscrcpy.ffi.Screen, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn Mirror.events(mut m: Mirror, control: Option<std.os.Fd>) -> bool needs { samtux.ffi.Screen, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let raw = std.bytes.Bytes.new()
-    while bscrcpy.ffi.Screen.poll(mut raw) {
-        let .Some(ev) = bscrcpy.ui.decode_event(raw) else { continue }
+    while samtux.ffi.Screen.poll(mut raw) {
+        let .Some(ev) = samtux.ui.decode_event(raw) else { continue }
         let at = m.area()
-        let video = m.shown ?? bscrcpy.ui.Size { width: 1, height: 1 }
+        let video = m.shown ?? samtux.ui.Size { width: 1, height: 1 }
         let action = m.input.handle(ev, at, video)
         if m.toolbar { action = m.on_buttons(ev, action) }
         match action {
@@ -283,14 +283,14 @@ priv fn Mirror.events(mut m: Mirror, control: Option<std.os.Fd>) -> bool needs {
             .Redraw => m.dirty = true,
             .Send(msg) => if m.shown is .Some(_) { send(control, msg)? },
             .Tap(keycode) => {
-                for action in [bscrcpy.protocol.KeyAction.Down, bscrcpy.protocol.KeyAction.Up] {
-                    send(control, bscrcpy.protocol.ControlMsg.Keycode { action, keycode, repeat: 0, metastate: 0 })?
+                for action in [samtux.protocol.KeyAction.Down, samtux.protocol.KeyAction.Up] {
+                    send(control, samtux.protocol.ControlMsg.Keycode { action, keycode, repeat: 0, metastate: 0 })?
                 }
             }
             .ToggleScreen => {
                 m.screen_on = !m.screen_on
                 m.dirty = true
-                send(control, bscrcpy.protocol.ControlMsg.SetDisplayPower(m.screen_on))?
+                send(control, samtux.protocol.ControlMsg.SetDisplayPower(m.screen_on))?
             }
             .ToggleClaude => m.toggle_claude(control)?,
             .Paste => m.push_clipboard(control, true)?,
@@ -301,10 +301,10 @@ priv fn Mirror.events(mut m: Mirror, control: Option<std.os.Fd>) -> bool needs {
 }
 
 /// Lets the strip have its events; the rest keep the meaning they have on the picture.
-priv fn Mirror.on_buttons(mut m: Mirror, ev: bscrcpy.ui.InputEvent, otherwise: bscrcpy.ui.Action) -> bscrcpy.ui.Action needs { bscrcpy.ffi.Screen } {
+priv fn Mirror.on_buttons(mut m: Mirror, ev: samtux.ui.InputEvent, otherwise: samtux.ui.Action) -> samtux.ui.Action needs { samtux.ffi.Screen } {
     let window = m.window()
-    let over: Option<bscrcpy.ui.Button> = match ev {
-        .Motion { x, y, .. } => if m.input.is_touching() { .None } else { bscrcpy.ui.button_at(x, y, window) },
+    let over: Option<samtux.ui.Button> = match ev {
+        .Motion { x, y, .. } => if m.input.is_touching() { .None } else { samtux.ui.button_at(x, y, window) },
         .Leave => .None,
         _ => m.hover,
     }
@@ -313,44 +313,44 @@ priv fn Mirror.on_buttons(mut m: Mirror, ev: bscrcpy.ui.InputEvent, otherwise: b
         m.dirty = true
         m.name_window()
     }
-    if ev is .Button { down, button, x, y } && !m.input.is_touching() && bscrcpy.ui.on_bar(x, window) {
+    if ev is .Button { down, button, x, y } && !m.input.is_touching() && samtux.ui.on_bar(x, window) {
         // Letting go here may still end a drag that began on the picture.
         if !down { return otherwise.clone() }
-        if button == bscrcpy.ui.MouseButton.Left && bscrcpy.ui.button_at(x, y, window) is .Some(b) { return bscrcpy.ui.press(b) }
+        if button == samtux.ui.MouseButton.Left && samtux.ui.button_at(x, y, window) is .Some(b) { return samtux.ui.press(b) }
         return .Nothing
     }
     otherwise.clone()
 }
 
-priv fn Mirror.push_clipboard(mut m: Mirror, control: Option<std.os.Fd>, paste: bool) needs { bscrcpy.ffi.Screen, std.sys.Net } fails { std.sys.IoError } {
-    let text = bscrcpy.ffi.Screen.clipboard()
+priv fn Mirror.push_clipboard(mut m: Mirror, control: Option<std.os.Fd>, paste: bool) needs { samtux.ffi.Screen, std.sys.Net } fails { std.sys.IoError } {
+    let text = samtux.ffi.Screen.clipboard()
     if text.is_empty() || (!paste && text == m.clipboard) { return }
     m.clipboard = text.clone()
     m.sequence += 1
-    send(control, bscrcpy.protocol.ControlMsg.SetClipboard { sequence: m.sequence, paste, text })?
+    send(control, samtux.protocol.ControlMsg.SetClipboard { sequence: m.sequence, paste, text })?
 }
 
 /// Applies the device's messages; an unreadable one ends the control channel's use, not the video.
-priv fn Mirror.replies(mut m: Mirror, mut inbox: std.bytes.Bytes) -> bool needs { bscrcpy.ffi.Screen } {
+priv fn Mirror.replies(mut m: Mirror, mut inbox: std.bytes.Bytes) -> bool needs { samtux.ffi.Screen } {
     try {
-        while bscrcpy.protocol.parse_device_msg(inbox)? is .Some((msg, used)) {
+        while samtux.protocol.parse_device_msg(inbox)? is .Some((msg, used)) {
             inbox.consume(used)
             if msg is .Clipboard(text) && text != m.clipboard {
                 m.clipboard = text.clone()
-                bscrcpy.ffi.Screen.set_clipboard(text)
+                samtux.ffi.Screen.set_clipboard(text)
             }
         }
         true
     } catch {
-        bscrcpy.protocol.DeviceMsgError.UnknownType { .. } => false,
-        bscrcpy.protocol.DeviceMsgError.TooLong { .. } => false,
-        bscrcpy.protocol.DeviceMsgError.NotUtf8 => false,
+        samtux.protocol.DeviceMsgError.UnknownType { .. } => false,
+        samtux.protocol.DeviceMsgError.TooLong { .. } => false,
+        samtux.protocol.DeviceMsgError.NotUtf8 => false,
     }
 }
 
 /// Reads the handshake up to the first session packet; packets after it stay in `demux`.
-priv fn handshake(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bscrcpy.protocol.VideoCodec, bscrcpy.protocol.Session) needs { std.sys.Net } fails { std.sys.IoError, MirrorError } {
-    let codec = bscrcpy.protocol.VideoCodec.H264
+priv fn handshake(video: std.os.Fd, mut demux: samtux.protocol.Demuxer) -> (samtux.protocol.VideoCodec, samtux.protocol.Session) needs { std.sys.Net } fails { std.sys.IoError, MirrorError } {
+    let codec = samtux.protocol.VideoCodec.H264
     let chunk = std.bytes.Bytes.new()
     loop {
         while next_event(mut demux)? is .Some(ev) {
@@ -369,8 +369,8 @@ priv fn handshake(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bsc
 }
 
 /// Mirrors until the window closes or the device is gone for good.
-pub fn mirror(move first: bscrcpy.adb.Session, mut link: bscrcpy.adb.Link, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
-    let demux = bscrcpy.protocol.Demuxer.new()
+pub fn mirror(move first: samtux.adb.Session, mut link: samtux.adb.Link, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, samtux.adb.Adb, samtux.notice.Notice, samtux.ffi.Codec, samtux.ffi.Screen, samtux.ffi.Sound } fails { MirrorError } {
+    let demux = samtux.protocol.Demuxer.new()
     let opened = try open_first(first.video, link.serial, mut demux, o)
     match move opened {
         .Err(e) => {
@@ -422,13 +422,13 @@ priv fn settle_end(ended: Result<End, MirrorError>, forgiving: bool) -> End fail
 }
 
 /// Notes where the phone listens, if it is announcing itself.
-priv fn Mirror.locate(mut m: Mirror, serial: str) needs { bscrcpy.adb.Adb } {
-    if bscrcpy.adb.is_wireless(serial) && wireless_address(serial) is .Some(found) { m.address = .Some(found) }
+priv fn Mirror.locate(mut m: Mirror, serial: str) needs { samtux.adb.Adb } {
+    if samtux.adb.is_wireless(serial) && wireless_address(serial) is .Some(found) { m.address = .Some(found) }
 }
 
-priv fn wireless_address(serial: str) -> Option<std.sys.SocketAddr> from {} needs { bscrcpy.adb.Adb } {
-    let listing = bscrcpy.adb.Adb.run(["mdns", "services"]) catch { bscrcpy.adb.AdbError { .. } => return .None }
-    let .Some(text) = bscrcpy.adb.connect_address(bscrcpy.adb.parse_services(listing), serial) else { return .None }
+priv fn wireless_address(serial: str) -> Option<std.sys.SocketAddr> from {} needs { samtux.adb.Adb } {
+    let listing = samtux.adb.Adb.run(["mdns", "services"]) catch { samtux.adb.AdbError { .. } => return .None }
+    let .Some(text) = samtux.adb.connect_address(samtux.adb.parse_services(listing), serial) else { return .None }
     .Some(std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => return .None })
 }
 
@@ -454,23 +454,23 @@ priv fn knock(address: Option<std.sys.SocketAddr>) -> Knock needs { std.sys.Net 
 }
 
 /// Opens the window and the decoder for a stream that just shook hands.
-priv fn Mirror.open(title: str, codec: bscrcpy.protocol.VideoCodec, session: bscrcpy.protocol.Session, serial: str, o: MirrorOptions) -> Mirror from {} needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
-    let decoder = bscrcpy.decoder.VideoDecoder.open(codec, o.backend) catch { e => fail MirrorError.Codec(e) }
+priv fn Mirror.open(title: str, codec: samtux.protocol.VideoCodec, session: samtux.protocol.Session, serial: str, o: MirrorOptions) -> Mirror from {} needs { samtux.ffi.Codec, samtux.ffi.Screen } fails { MirrorError } {
+    let decoder = samtux.decoder.VideoDecoder.open(codec, o.backend) catch { e => fail MirrorError.Codec(e) }
     errdefer decoder.close()
-    let video = bscrcpy.ui.Size { width: session.width.to_i32(), height: session.height.to_i32() }
-    let display = bscrcpy.ffi.Screen.open(title, video.width, video.height) catch { e => fail MirrorError.Screen(e) }
-    let size = bscrcpy.ui.initial_size(video, bscrcpy.ffi.Screen.usable(display))
-    bscrcpy.ffi.Screen.resize(display, size.width + if o.toolbar { bscrcpy.ui.BAR_WIDTH } else { 0 }, size.height)
+    let video = samtux.ui.Size { width: session.width.to_i32(), height: session.height.to_i32() }
+    let display = samtux.ffi.Screen.open(title, video.width, video.height) catch { e => fail MirrorError.Screen(e) }
+    let size = samtux.ui.initial_size(video, samtux.ffi.Screen.usable(display))
+    samtux.ffi.Screen.resize(display, size.width + if o.toolbar { samtux.ui.BAR_WIDTH } else { 0 }, size.height)
     Mirror {
-        display: move display, decoder: move decoder, shown: .None, input: bscrcpy.ui.Input.new(),
+        display: move display, decoder: move decoder, shown: .None, input: samtux.ui.Input.new(),
         clipboard: "", sequence: 0, screen_on: true, dirty: true, stats: Stats.new(),
         title: title.clone(), faded: false, closed: false, is_told: false, address: .None,
         toolbar: o.toolbar, is_portuguese: o.is_portuguese, hover: .None, drawn: .None,
-        gate: bscrcpy.agent.Gate.new(o.agent_dir), serial: serial.clone(),
+        gate: samtux.agent.Gate.new(o.agent_dir), serial: serial.clone(),
     }
 }
 
-priv fn save_ppm(path: str, shot: bscrcpy.ffi.Shot) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save_ppm(path: str, shot: samtux.ffi.Shot) needs { std.sys.Fs } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     out.push_str("P6\n${shot.width} ${shot.height}\n255\n")
     out.push_bytes(shot.rgb)
@@ -478,7 +478,7 @@ priv fn save_ppm(path: str, shot: bscrcpy.ffi.Shot) needs { std.sys.Fs } fails {
 }
 
 /// Shakes hands with the first session and opens the window for it.
-priv fn open_first(video: std.os.Fd, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> Mirror from {} needs { std.sys.Net, std.sys.Stdio, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
+priv fn open_first(video: std.os.Fd, serial: str, mut demux: samtux.protocol.Demuxer, o: MirrorOptions) -> Mirror from {} needs { std.sys.Net, std.sys.Stdio, samtux.ffi.Codec, samtux.ffi.Screen } fails { MirrorError } {
     let (codec, session) = greet(video, mut demux)?
     let m = Mirror.open(demux.device_name, codec, session, serial, o)?
     std.sys.Stdio.eprintln("${demux.device_name}: ${session.width}x${session.height} ${codec.name()}, decoder ${m.decoder.label}")
@@ -486,7 +486,7 @@ priv fn open_first(video: std.os.Fd, serial: str, mut demux: bscrcpy.protocol.De
 }
 
 /// `handshake` with its failures in this module's terms.
-priv fn greet(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bscrcpy.protocol.VideoCodec, bscrcpy.protocol.Session) needs { std.sys.Net } fails { MirrorError } {
+priv fn greet(video: std.os.Fd, mut demux: samtux.protocol.Demuxer) -> (samtux.protocol.VideoCodec, samtux.protocol.Session) needs { std.sys.Net } fails { MirrorError } {
     try { handshake(video, mut demux)? } catch {
         std.sys.IoError { kind, path } => fail MirrorError.Io(std.sys.IoError { kind, path }),
         e => fail e,
@@ -494,22 +494,22 @@ priv fn greet(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bscrcpy
 }
 
 /// Carries on in the same window with a new session.
-priv fn Mirror.resume(mut m: Mirror, next: bscrcpy.adb.Session, serial: str, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
-    let demux = bscrcpy.protocol.Demuxer.new()
+priv fn Mirror.resume(mut m: Mirror, next: samtux.adb.Session, serial: str, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, samtux.adb.Adb, samtux.notice.Notice, samtux.ffi.Codec, samtux.ffi.Screen, samtux.ffi.Sound } fails { MirrorError } {
+    let demux = samtux.protocol.Demuxer.new()
     let _ = greet(next.video, mut demux)?
     m.decoder.restart() catch { e => fail MirrorError.Codec(e) }
     // Whatever was held down belongs to the old session.
-    m.input = bscrcpy.ui.Input.new()
-    if m.is_told { bscrcpy.notice.Notice.tell(.Back) }
+    m.input = samtux.ui.Input.new()
+    if m.is_told { samtux.notice.Notice.tell(.Back) }
     m.is_told = false
     session_loop(mut m, next, serial, mut demux, o)?
 }
 
 /// Keeps the window alive while looking for the phone. `.None` when the person closed the window
 /// (`closed`), turned wireless debugging off, or waited long enough.
-priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bscrcpy.adb.Session> needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Screen } fails { MirrorError } {
+priv fn Mirror.wait_back(mut m: Mirror, mut link: samtux.adb.Link) -> Option<samtux.adb.Session> needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, samtux.adb.Adb, samtux.notice.Notice, samtux.ffi.Screen } fails { MirrorError } {
     let nobody: Option<std.os.Fd> = .None
-    defer bscrcpy.adb.hang_up(move nobody)
+    defer samtux.adb.hang_up(move nobody)
     let start = std.sys.Clock.now()
     let look_at = start
     // The phone may answer "refused" once while it is only starting over.
@@ -526,27 +526,27 @@ priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bs
         let now = std.sys.Clock.now()
         // By now a phone that was turned off would have said so.
         if !m.is_told && now - start > TELL_AFTER_NS {
-            bscrcpy.notice.Notice.tell(.Lost)
+            samtux.notice.Notice.tell(.Lost)
             m.is_told = true
         }
         if now - start > PATIENCE_NS {
-            bscrcpy.notice.Notice.tell(.GaveUp)
+            samtux.notice.Notice.tell(.GaveUp)
             return .None
         }
         if now >= look_at {
-            let listing = bscrcpy.adb.Adb.run(["devices"]) ?? ""
-            if bscrcpy.adb.find_again(bscrcpy.adb.parse_devices(listing), link.serial) is .Some(serial) {
+            let listing = samtux.adb.Adb.run(["devices"]) ?? ""
+            if samtux.adb.find_again(samtux.adb.parse_devices(listing), link.serial) is .Some(serial) {
                 link.serial = serial
                 match move (try link.connect()) {
                     .Ok(session) => return .Some(move session),
                     .Err(_) => {}
                 }
-            } else if bscrcpy.adb.is_wireless(link.serial) {
+            } else if samtux.adb.is_wireless(link.serial) {
                 // Asked every time: the phone may come back listening somewhere else.
                 m.locate(link.serial)
                 match knock(m.address) {
                     // adb does not return by itself to a connection it was told to drop.
-                    .Open => { let _ = try bscrcpy.adb.Adb.run(["connect", link.serial.clone()]) }
+                    .Open => { let _ = try samtux.adb.Adb.run(["connect", link.serial.clone()]) }
                     .Refused => {
                         refusals += 1
                         if refusals >= 2 { return .None }
@@ -561,23 +561,23 @@ priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bs
 }
 
 /// Mirrors one session until it or the window ends.
-priv fn session_loop(mut m: Mirror, s: bscrcpy.adb.Session, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
+priv fn session_loop(mut m: Mirror, s: samtux.adb.Session, serial: str, mut demux: samtux.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, samtux.adb.Adb, samtux.ffi.Codec, samtux.ffi.Screen, samtux.ffi.Sound } fails { MirrorError } {
     try {
         run_session(mut m, s.video, s.audio, s.control, serial, mut demux, o)?
     } catch {
         std.sys.IoError { kind, path } => fail MirrorError.Io(std.sys.IoError { kind, path }),
-        bscrcpy.ffi.ScreenError { what, detail } => fail MirrorError.Screen(bscrcpy.ffi.ScreenError { what, detail }),
+        samtux.ffi.ScreenError { what, detail } => fail MirrorError.Screen(samtux.ffi.ScreenError { what, detail }),
         e => fail e,
     }
 }
 
-priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { std.sys.IoError, bscrcpy.ffi.ScreenError, MirrorError } {
+priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, serial: str, mut demux: samtux.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, samtux.adb.Adb, samtux.ffi.Codec, samtux.ffi.Screen, samtux.ffi.Sound } fails { std.sys.IoError, samtux.ffi.ScreenError, MirrorError } {
     if o.screen_off || !m.screen_on {
         m.screen_on = false
-        send(control, bscrcpy.protocol.ControlMsg.SetDisplayPower(false))?
+        send(control, samtux.protocol.ControlMsg.SetDisplayPower(false))?
     }
 
-    let sound = bscrcpy.audio.Channel.new(o.audio_buffer_ms)
+    let sound = samtux.audio.Channel.new(o.audio_buffer_ms)
     defer sound.close()
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
@@ -595,7 +595,7 @@ priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, c
     let listening = control is .Some(_)
     let live = true
     // Only Wi-Fi can go quiet without the connection ending.
-    let watched = o.reconnect && bscrcpy.adb.is_wireless(serial)
+    let watched = o.reconnect && samtux.adb.is_wireless(serial)
     let heard_at = std.sys.Clock.now()
     let quiet_limit = if audio is .Some(_) { QUIET_NS } else { QUIET_MUTE_NS }
     while live {
@@ -613,7 +613,7 @@ priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, c
         if m.dirty {
             m.draw()?
             if !o.screenshot.is_empty() {
-                if bscrcpy.ffi.Screen.capture(m.display)? is .Some(shot) {
+                if samtux.ffi.Screen.capture(m.display)? is .Some(shot) {
                     save_ppm(o.screenshot, shot)?
                     break
                 }
@@ -625,9 +625,9 @@ priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, c
             let now = std.sys.Clock.now()
             if ready.len() > 0 { heard_at = now }
             if now - heard_at > quiet_limit {
-                if !bscrcpy.adb.Adb.is_alive(serial) {
+                if !samtux.adb.Adb.is_alive(serial) {
                     // adb would go on listing the dead connection, in the way of a new one.
-                    let _ = try bscrcpy.adb.Adb.run(["disconnect", serial.clone()])
+                    let _ = try samtux.adb.Adb.run(["disconnect", serial.clone()])
                     live = false
                     break
                 }
@@ -645,7 +645,7 @@ priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, c
                     if std.sys.Net.recv_upto(fd, mut chunk, READ_MAX)? == 0 {
                         std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
                     }
-                    if sound.push(chunk) is .Some(why) { std.sys.Stdio.eprintln("bscrcpy: no sound: $why") }
+                    if sound.push(chunk) is .Some(why) { std.sys.Stdio.eprintln("samtux: no sound: $why") }
                 }
             } else if control is .Some(fd) && listening {
                 let got = std.sys.Net.recv_upto(fd, mut chunk, READ_MAX)?

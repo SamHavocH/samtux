@@ -1,6 +1,6 @@
 /// Pairing over Wi-Fi and noticing when a paired phone turns its wireless debugging on.
 /// Everything here but `pair` is pure.
-namespace bscrcpy.adb
+namespace samtux.adb
 
 /// A discovered network service, as `adb mdns services` lists it.
 @derive(Eq, Show)

@@ -1,8 +1,8 @@
-/// How `bscrcpy mcp` and the window talk, through two files in a directory only the person can read:
+/// How `samtux mcp` and the window talk, through two files in a directory only the person can read:
 /// `allowed` exists while the window's Claude button is on, and `request` holds one action, which
 /// the window removes when it is done. Every touch and key goes through the window, so turning the
 /// button off stops them whatever the other side does. Pure.
-namespace bscrcpy.agent
+namespace samtux.agent
 
 /// Not the mouse, so that the person can go on using the window.
 priv const POINTER_FINGER: u64 = 0xffff_ffff_ffff_fffe
@@ -66,17 +66,17 @@ pub fn Request.read(raw: str) -> Option<Request> {
 @derive(Eq, Show)
 pub struct Step {
     pub at_ms: u64
-    pub msg: bscrcpy.protocol.ControlMsg
+    pub msg: samtux.protocol.ControlMsg
 }
 
-priv fn finger(action: bscrcpy.protocol.TouchAction, x: i32, y: i32, video: bscrcpy.ui.Size) -> bscrcpy.protocol.ControlMsg {
-    bscrcpy.protocol.ControlMsg.Touch {
+priv fn finger(action: samtux.protocol.TouchAction, x: i32, y: i32, video: samtux.ui.Size) -> samtux.protocol.ControlMsg {
+    samtux.protocol.ControlMsg.Touch {
         action, pointer: POINTER_FINGER,
-        at: bscrcpy.protocol.Position {
+        at: samtux.protocol.Position {
             x: std.num.clamp(x, 0, video.width - 1), y: std.num.clamp(y, 0, video.height - 1),
             width: video.width.to_u16(), height: video.height.to_u16(),
         },
-        pressure: if action == bscrcpy.protocol.TouchAction.Up { 0.0 } else { 1.0 },
+        pressure: if action == samtux.protocol.TouchAction.Up { 0.0 } else { 1.0 },
         action_button: 0, buttons: 0,
     }
 }
@@ -92,18 +92,18 @@ priv fn is_typable(text: str) -> bool {
 }
 
 /// The messages that carry a request out.
-pub fn Request.steps(r: Request, video: bscrcpy.ui.Size) -> Vec<Step> requires video.width > 0 && video.height > 0 {
+pub fn Request.steps(r: Request, video: samtux.ui.Size) -> Vec<Step> requires video.width > 0 && video.height > 0 {
     match r {
         .Key(keycode) => [
-            Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.Keycode { action: .Down, keycode, repeat: 0, metastate: 0 } },
-            Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.Keycode { action: .Up, keycode, repeat: 0, metastate: 0 } },
+            Step { at_ms: 0, msg: samtux.protocol.ControlMsg.Keycode { action: .Down, keycode, repeat: 0, metastate: 0 } },
+            Step { at_ms: 0, msg: samtux.protocol.ControlMsg.Keycode { action: .Up, keycode, repeat: 0, metastate: 0 } },
         ],
         .Text(text) => if text.is_empty() {
             []
         } else if is_typable(text) {
-            [Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.Text(text.clone()) }]
+            [Step { at_ms: 0, msg: samtux.protocol.ControlMsg.Text(text.clone()) }]
         } else {
-            [Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.SetClipboard { sequence: 0, paste: true, text: text.clone() } }]
+            [Step { at_ms: 0, msg: samtux.protocol.ControlMsg.SetClipboard { sequence: 0, paste: true, text: text.clone() } }]
         },
         .Swipe { x1, y1, x2, y2, ms } => {
             let out = [Step { at_ms: 0, msg: finger(.Down, x1, y1, video) }]

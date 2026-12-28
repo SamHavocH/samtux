@@ -1,6 +1,6 @@
 /// FFmpeg video decoding. Raw pointers stay in this file: the rest of the program sees `Codec`,
 /// a service over the linear `Decoder`.
-namespace bscrcpy.ffi
+namespace samtux.ffi
 
 priv const EAGAIN: i32 = -11
 priv const AVERROR_EOF: i32 = -541478725

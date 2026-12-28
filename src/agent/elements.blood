@@ -1,5 +1,5 @@
 /// Reads the screen description that Android's `uiautomator dump` writes. Pure.
-namespace bscrcpy.agent
+namespace samtux.agent
 
 /// The value of `name="..."` in a tag, as written.
 priv fn attribute(tag: str, name: str) -> str {

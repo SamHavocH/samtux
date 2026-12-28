@@ -1,5 +1,5 @@
 /// SDL2 window, video texture and input. Raw pointers stay in this file.
-namespace bscrcpy.ffi
+namespace samtux.ffi
 
 priv const INIT_VIDEO: u32 = 0x20
 priv const POS_UNDEFINED: i32 = 0x1fff_0000
@@ -132,10 +132,10 @@ pub layer Screen.Sdl: Screen needs { SdlSys, std.Unsafe } {
         // Smooth scaling, and the click that focuses the window also reaches the phone.
         let _ = SdlSys.set_hint(c"SDL_RENDER_SCALE_QUALITY", c"linear")
         // Ties the window to the desktop entry, and so to its icon.
-        let _ = SdlSys.set_hint(c"SDL_APP_ID", c"bscrcpy")
+        let _ = SdlSys.set_hint(c"SDL_APP_ID", c"samtux")
         let _ = SdlSys.set_hint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1")
         provide { std.mem.Arena } {
-            let c_title = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => c"bscrcpy" }
+            let c_title = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => c"samtux" }
             let .Some(window) = SdlSys.create_window(c_title, POS_UNDEFINED, POS_UNDEFINED, width, height, WINDOW_RESIZABLE) else {
                 fail sdl_failed("window")
             }

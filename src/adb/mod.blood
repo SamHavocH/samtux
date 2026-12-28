@@ -1,5 +1,5 @@
 /// The `adb` command line behind a service, so sessions can be tested without a phone.
-namespace bscrcpy.adb
+namespace samtux.adb
 
 /// An `adb` command that failed, with what it printed.
 @derive(Eq, Show)

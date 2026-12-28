@@ -1,5 +1,5 @@
 /// Incremental demuxer: feed it whatever the socket returned, take out whole events.
-namespace bscrcpy.protocol
+namespace samtux.protocol
 
 /// What the stream just delivered.
 @derive(Copy, Eq, Show)
