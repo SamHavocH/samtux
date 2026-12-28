@@ -1,0 +1,82 @@
+/// Reads the screen description that Android's `uiautomator dump` writes. Pure.
+namespace bscrcpy.agent
+
+/// The value of `name="..."` in a tag, as written.
+priv fn attribute(tag: str, name: str) -> str {
+    let key = " $name=\""
+    let from = (tag.find(key) catch { _ => return "" }) + key.len()
+    let to = tag.find_from("\"", from) catch { _ => return "" }
+    let out = std.text.Builder.new()
+    out.push_str_range(tag, from, to - from)
+    out.finish()
+}
+
+priv fn unescape(s: str) -> str {
+    if !s.contains("&") { return s.trim() }
+    s.replace("&#10;", " ").replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&amp;", "&").trim()
+}
+
+/// `[left,top][right,bottom]` to the middle; `.None` for something with no size.
+priv fn middle(bounds: str) -> Option<(i64, i64)> {
+    let f = bounds.replace("][", ",").replace("[", "").replace("]", "").split(",")
+    if f.len() != 4 { return .None }
+    let n: Vec<i64> = []
+    for part in f { n.push(std.num.parse_i64(part) catch { _ => return .None }) }
+    if n[2] <= n[0] || n[3] <= n[1] { return .None }
+    .Some(((n[0] + n[2]) / 2, (n[1] + n[3]) / 2))
+}
+
+/// One line for each thing worth knowing about: where to tap, what it says, what it is.
+pub fn describe_screen(xml: str) -> str {
+    let out = std.text.Builder.new()
+    let app = ""
+    for tag in xml.split("<node") {
+        if !tag.contains(" bounds=") { continue }
+        if app.is_empty() {
+            app = attribute(tag, "package")
+            out.push_line("app: $app")
+        }
+        let .Some((x, y)) = middle(attribute(tag, "bounds")) else { continue }
+        let is_secret = attribute(tag, "password") == "true"
+        let text = if is_secret { "(hidden password)" } else { unescape(attribute(tag, "text")) }
+        let about = unescape(attribute(tag, "content-desc"))
+        let traits: Vec<str> = []
+        let class = attribute(tag, "class")
+        let is_input = class.ends_with("EditText")
+        if is_input { traits.push("input") }
+        for (name, word) in [("clickable", "tappable"), ("focused", "focused"), ("checked", "checked"), ("selected", "selected"), ("scrollable", "scrollable")] {
+            if attribute(tag, name) == "true" { traits.push(word.clone()) }
+        }
+        let has_words = !text.is_empty() || !about.is_empty()
+        if !has_words && traits.is_empty() { continue }
+        let line = "$x,$y"
+        if !text.is_empty() { line = "$line \"$text\"" }
+        if !about.is_empty() && about != text { line = "$line ($about)" }
+        // An unlabelled control is only known by the name its programmer gave it.
+        let id = attribute(tag, "resource-id")
+        if (!has_words || is_input) && id.contains("/") { line = "$line #${id.split("/")[1]}" }
+        if !traits.is_empty() { line = "$line [${std.text.join(traits, ", ")}]" }
+        out.push_line(line)
+    }
+    out.finish()
+}
+
+/// The size from `wm size`, turned to the way the picture is turned.
+pub fn screen_size(said: str, is_landscape: bool) -> Option<(i64, i64)> {
+    let found: Option<(i64, i64)> = .None
+    // An override, when there is one, is the last line.
+    for line in said.lines() {
+        let halves = line.split(": ")
+        if halves.len() != 2 { continue }
+        let f = halves[1].trim().split("x")
+        if f.len() != 2 { continue }
+        let w = std.num.parse_i64(f[0]) catch { _ => continue }
+        let h = std.num.parse_i64(f[1]) catch { _ => continue }
+        if w <= 0 || h <= 0 { continue }
+        let short_side = std.num.min(w, h)
+        let long_side = std.num.max(w, h)
+        found = .Some(if is_landscape { (long_side, short_side) } else { (short_side, long_side) })
+    }
+    found
+}

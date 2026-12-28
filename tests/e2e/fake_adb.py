@@ -196,6 +196,12 @@ def main():
     if args[0] == "forward" and args[1] != "--remove":
         with open(f"{DIR}/port", "w") as f:
             f.write(args[1].removeprefix("tcp:"))
+    elif args[0] == "shell" and len(args) == 2 and "app_process" not in args[1]:
+        if args[1] == "wm size":
+            print("Physical size: 1440x3200")
+        elif "uiautomator" in args[1]:
+            print('<hierarchy><node text="" package="fake.app" bounds="[0,0][1440,3200]"><node text="Enviar &amp; sair" '
+                  'package="fake.app" clickable="true" bounds="[100,200][300,400]" /></node></hierarchy>')
     elif args[0] == "shell":
         options = dict(a.split("=", 1) for a in args if "=" in a)
         with open(f"{DIR}/port") as f:

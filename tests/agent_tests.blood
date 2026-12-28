@@ -1,0 +1,66 @@
+/// What Claude's side reads and asks for, without a phone or a window.
+namespace bscrcpy.agent_tests
+
+priv const VIDEO: bscrcpy.ui.Size = bscrcpy.ui.Size { width: 720, height: 1600 }
+
+test "a screen description keeps what matters and hides passwords" {
+    let xml = r#"<hierarchy rotation="0"><node text="" class="android.widget.FrameLayout" package="com.whatsapp" content-desc="" clickable="false" password="false" bounds="[0,0][1080,2340]"><node text="Ana &amp; &quot;Bia&quot;" resource-id="com.whatsapp:id/name" class="android.widget.TextView" package="com.whatsapp" content-desc="" clickable="true" password="false" bounds="[100,200][300,400]" /><node text="" resource-id="com.whatsapp:id/entry" class="android.widget.EditText" content-desc="" clickable="true" focused="true" password="false" bounds="[0,2000][900,2100]" hint="Mensagem"/><node text="segredo" class="android.widget.EditText" password="true" bounds="[0,10][10,20]"/><node text="fora" bounds="[5,5][5,5]"/></node></hierarchy>"#
+    let said = bscrcpy.agent.describe_screen(xml)
+    assert said == "app: com.whatsapp\n200,300 \"Ana & \"Bia\"\" [tappable]\n450,2050 #entry [input, tappable, focused]\n5,15 \"(hidden password)\" [input]\n"
+}
+
+test "screen size follows the override and the rotation" {
+    let said = "Physical size: 1440x3120\nOverride size: 1080x2340\n"
+    assert bscrcpy.agent.screen_size(said, false) == .Some((1080, 2340))
+    assert bscrcpy.agent.screen_size(said, true) == .Some((2340, 1080))
+    assert bscrcpy.agent.screen_size("error", false) is .None
+}
+
+test "requests and passes survive the trip" {
+    let asked = [
+        bscrcpy.agent.Request.Swipe { x1: 1, y1: 2, x2: 3, y2: 4, ms: 500 }, bscrcpy.agent.Request.Key(66),
+        bscrcpy.agent.Request.Text("olá\nkey 3 é texto"), bscrcpy.agent.Request.Text(""),
+    ]
+    for r in asked { assert bscrcpy.agent.Request.read(r.write()) == .Some(r.clone()) }
+    for bad in ["", "swipe 1 2 3", "swipe a 2 3 4 5", "key", "nada 1"] { assert bscrcpy.agent.Request.read(bad) is .None }
+    let p = bscrcpy.agent.Pass { pid: 7, serial: "adb-X-y._adb-tls-connect._tcp", width: 720, height: 1600 }
+    assert bscrcpy.agent.Pass.read(p.write()) == .Some(p)
+    assert bscrcpy.agent.Pass.read("7\tX\t0\t0\n") is .None
+}
+
+test "only plain text is typed; the rest is pasted" {
+    assert bscrcpy.agent.Request.Text("oi").steps(VIDEO)[0].msg is .Text(_)
+    for t in ["olá", "duas\nlinhas", "👍", std.text.repeat("a", 301)] {
+        assert bscrcpy.agent.Request.Text(t.clone()).steps(VIDEO)[0].msg is .SetClipboard { paste: true, .. }
+    }
+}
+
+/// Every drag starts with a finger down, ends with it up, and stays inside the picture.
+test "a drag is whole" (seed: u64, mut t: std.Tape) {
+    let r = bscrcpy.agent.Request.Swipe {
+        x1: t.int_span(-50, 800).to_i32(), y1: t.int_span(-50, 1700).to_i32(),
+        x2: t.int_span(-50, 800).to_i32(), y2: t.int_span(-50, 1700).to_i32(), ms: t.uint_span(1, 5000),
+    }
+    let steps = r.steps(VIDEO)
+    let last: u64 = 0
+    for s in steps {
+        assert s.at_ms >= last
+        last = s.at_ms
+        assert s.msg is .Touch { at, .. } && at.x >= 0 && at.x < 720 && at.y >= 0 && at.y < 1600
+    }
+    assert steps[0].msg is .Touch { action: .Down, .. }
+    assert steps[steps.len() - 1].msg is .Touch { action: .Up, .. }
+}
+
+test "buttons are where they are drawn" {
+    let window = bscrcpy.ui.Size { width: 600, height: 1200 }
+    assert bscrcpy.ui.button_at(576, 20, window) == .Some(.Claude)
+    assert bscrcpy.ui.button_at(576, 60, window) == .Some(.Back)
+    assert bscrcpy.ui.button_at(551, 20, window) is .None
+    assert bscrcpy.ui.button_at(576, 900, window) is .None
+    // Too short for the second, too narrow for any.
+    assert bscrcpy.ui.button_at(576, 60, bscrcpy.ui.Size { width: 600, height: 80 }) is .None
+    assert bscrcpy.ui.bar_width(bscrcpy.ui.Size { width: 100, height: 900 }) == 0
+    let look = bscrcpy.ui.BarLook { height: 400, hover: .None, claude_on: true, screen_on: true }
+    assert bscrcpy.ui.draw_bar(look).len() == 48 * 400 * 4
+}

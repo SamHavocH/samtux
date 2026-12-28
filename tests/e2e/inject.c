@@ -38,11 +38,26 @@ int SDL_PollEvent(SDL_Event *out) {
     return got;
 }
 
+// Clicks every button of the strip from the bottom up, leaving Claude's on.
+static void click_buttons(int w) {
+    for (int i = 6; i >= 0; i--) {
+        int y = 6 + 46 * i + 23;
+        motion(w - 24, y, 0);
+        button(SDL_MOUSEBUTTONDOWN, SDL_BUTTON_LEFT, w - 24, y);
+        button(SDL_MOUSEBUTTONUP, SDL_BUTTON_LEFT, w - 24, y);
+        SDL_Delay(50);
+    }
+}
+
 static void *script(void *unused) {
     (void) unused;
     SDL_Delay(1500);  // the GPU decoder needs a moment to open
     int w, h;
     SDL_GetWindowSize(window, &w, &h);
+    if (getenv("INJECT_BUTTONS")) {
+        click_buttons(w);
+        return NULL;
+    }
     motion(w / 2, h / 2, 0);
     button(SDL_MOUSEBUTTONDOWN, SDL_BUTTON_LEFT, w / 2, h / 2);
     motion(-50, h / 2, SDL_BUTTON_LMASK);

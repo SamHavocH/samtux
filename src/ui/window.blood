@@ -21,6 +21,8 @@ pub enum InputEvent {
     Motion { x: i32, y: i32, left_held: bool }
     Wheel { horizontal: f32, vertical: f32 }
     ClipboardChanged
+    /// The pointer left the window.
+    Leave
 }
 
 /// Decodes one `SDL_Event`, or `.None` for a kind this client ignores.
@@ -30,6 +32,7 @@ pub fn decode_event(raw: [u8]) -> Option<InputEvent> requires raw.len() >= 56 {
         0x200 => match raw[12] {
             // SHOWN, EXPOSED, SIZE_CHANGED, RESTORED
             1 | 3 | 6 | 9 => .Some(InputEvent.Expose),
+            11 => .Some(InputEvent.Leave),
             _ => .None,
         },
         0x300 | 0x301 => .Some(InputEvent.Key {

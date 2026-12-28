@@ -4,6 +4,7 @@
 Usage: tests/e2e/run.py [software|nvdec|vaapi ...]   (default: software)
 Needs ffmpeg with libx264/libx265/libaom and a C compiler.
 """
+import json
 import math
 import os
 import pathlib
@@ -25,7 +26,7 @@ def run(*args, **env):
     for name in ("control.bin", "calls.txt"):
         (WORK / name).unlink(missing_ok=True)
     return subprocess.run(
-        [PROGRAM, "--adb", HERE / "fake_adb.py", "--port", PORT, "--no-reconnect", *args], cwd=ROOT,
+        [PROGRAM, "--adb", HERE / "fake_adb.py", "--port", PORT, "--no-reconnect", "--no-toolbar", *args], cwd=ROOT,
         env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "FAKE_ADB_DIR": str(WORK), **env},
         capture_output=True, text=True, timeout=60)
 
@@ -45,6 +46,73 @@ def reconnecting():
     alive = p.poll() is None
     p.terminate()
     return alive, p.wait(10), said + p.stderr.read()
+
+
+def buttons_and_claude(inject):
+    """Clicks every button, then uses the phone through `bscrcpy mcp` until the window closes."""
+    runtime = WORK / "runtime"
+    runtime.mkdir(exist_ok=True)
+    env = {**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "FAKE_ADB_DIR": str(WORK),
+           "XDG_RUNTIME_DIR": str(runtime), "FAKE_FRAMES": "300", "FAKE_GAP": "20"}
+    mcp = subprocess.Popen([PROGRAM, "mcp", "--adb", HERE / "fake_adb.py"], cwd=ROOT, env=env, text=True,
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    count = 0
+
+    def ask(method, **params):
+        nonlocal count
+        count += 1
+        mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": count, "method": method, "params": params}) + "\n")
+        mcp.stdin.flush()
+        reply = json.loads(mcp.stdout.readline())
+        assert reply["id"] == count, reply
+        return reply["result"]
+
+    def use(tool, **arguments):
+        r = ask("tools/call", name=tool, arguments=arguments)
+        return r.get("isError", False), r["content"][0].get("text")
+
+    hello = ask("initialize", protocolVersion="2025-06-18", capabilities={})
+    mcp.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+    names = {t["name"] for t in ask("tools/list")["tools"]}
+    check("mcp introduces itself", hello["serverInfo"]["name"] == "bscrcpy" and "phone_tap" in names, (hello, names))
+    refused = [use("phone_screen"), use("phone_tap", x=1, y=1)]
+    check("without a window Claude gets nothing", all(e and "not shared" in t for e, t in refused), refused)
+
+    (WORK / "control.bin").unlink(missing_ok=True)
+    window = subprocess.Popen([PROGRAM, "--adb", HERE / "fake_adb.py", "--port", PORT, "--decoder", "software"], cwd=ROOT,
+                              env={**env, "LD_PRELOAD": str(inject), "INJECT_BUTTONS": "1"}, stderr=subprocess.PIPE)
+    allowed = runtime / "bscrcpy/allowed"
+    for _ in range(100):  # the first picture comes before the clicks
+        if allowed.exists():
+            break
+        time.sleep(0.1)
+    key = lambda code: [struct.pack(">BBIII", 0, action, code, 0, 0) for action in (0, 1)]
+    msgs = control_messages((WORK / "control.bin").read_bytes())
+    check("every button does its job", msgs == [b"\x0a\x00", *key(25), *key(24), *key(187), *key(3), *key(4)], msgs)
+
+    seen = use("phone_screen")
+    check("Claude reads the screen", seen == (False, 'app: fake.app\n200,300 "Enviar & sair" [tappable]\n'), seen)
+    done = [use("phone_tap", x=200, y=300), use("phone_swipe", x1=700, y1=2000, x2=700, y2=1000, ms=200),
+            use("phone_type", text="oi, Ana"), use("phone_type", text="até já 👍"), use("phone_key", key="enter")]
+    wrong = [use("phone_tap", x=5000, y=1), use("phone_tap"), use("phone_open_app", package="a.b; reboot"), use("nada")]
+    check("mistakes are refused", all(e for e, _ in wrong), wrong)
+    new = control_messages((WORK / "control.bin").read_bytes())[len(msgs):]
+    touch = [struct.unpack(">BBQiiHHHII", m) for m in new if m[0] == 2]
+    tap, drag = touch[:2], touch[2:]
+    check("Claude's tap lands in the picture's own pixels",
+          [t[1:7] for t in tap] == [(a, 2**64 - 2, 100, 150, 720, 1600) for a in (0, 1)], tap)
+    check("Claude's drag is paced and whole", len(drag) > 8 and drag[0][1:5] == (0, 2**64 - 2, 350, 1000)
+          and drag[-1][1:5] == (1, 2**64 - 2, 350, 500), drag)
+    rest = [m for m in new if m[0] != 2]
+    check("Claude types, pastes and presses Enter", all(d == (False, "done") for d in done) and rest == [
+        b"\x01\0\0\0\x07oi, Ana", b"\x09" + bytes(8) + b"\x01" + struct.pack(">I", len("até já 👍".encode())) + "até já 👍".encode(),
+        *key(66)], (done, rest))
+    window.terminate()
+    window.wait(10)
+    late = use("phone_key", key="home")
+    check("closing the window shuts Claude out", late[0] and not allowed.exists(), late)
+    mcp.stdin.close()
+    check("mcp ends with its client", mcp.wait(5) == 0)
 
 
 def check(name, ok, detail=""):
@@ -172,6 +240,7 @@ def main():
     check("screen off, Enter, text, back, home, screen on", others == [
         b"\x0a\x00", key(0, 66), key(1, 66), b"\x01\0\0\0\x04" + "olá".encode(), b"\x04\x00", b"\x04\x01",
         key(0, 3), key(1, 3), b"\x0a\x01"], others)
+    buttons_and_claude(so)
     sys.exit(1 if check.failed else 0)
 
 

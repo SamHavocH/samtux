@@ -25,6 +25,7 @@ pub enum Action {
     Paste
     SyncClipboard
     ToggleScreen
+    ToggleClaude
 }
 
 /// SDL key to Android key, for keys that do not type text.
@@ -82,6 +83,7 @@ priv fn shortcut(sym: u32) -> Action {
         'o' => Action.ToggleScreen,
         'v' => Action.Paste,
         'q' => Action.Quit,
+        'c' => Action.ToggleClaude,
         _ => match sym {
             0x4000_0052 => Action.Tap(KEY_VOLUME_UP),
             0x4000_0051 => Action.Tap(KEY_VOLUME_DOWN),
@@ -103,6 +105,22 @@ pub struct Input {
 }
 
 pub fn Input.new() -> Input { Input { touching: false, x: 0, y: 0, repeat: 0, held: [] } }
+
+/// A drag is under way, and belongs to the picture wherever the pointer goes.
+pub fn Input.is_touching(i: Input) -> bool { i.touching }
+
+/// What clicking a button of the strip does.
+pub fn press(b: Button) -> Action {
+    match b {
+        .Claude => Action.ToggleClaude,
+        .Back => Action.Tap(KEY_BACK),
+        .Home => Action.Tap(KEY_HOME),
+        .Recents => Action.Tap(KEY_APP_SWITCH),
+        .VolumeUp => Action.Tap(KEY_VOLUME_UP),
+        .VolumeDown => Action.Tap(KEY_VOLUME_DOWN),
+        .Screen => Action.ToggleScreen,
+    }
+}
 
 priv fn touch(action: bscrcpy.protocol.TouchAction, at: bscrcpy.protocol.Position) -> Action {
     let up = action == bscrcpy.protocol.TouchAction.Up
@@ -149,6 +167,7 @@ pub fn Input.handle(mut i: Input, ev: InputEvent, at: bscrcpy.ffi.Rect, video: S
     match ev {
         .Quit => Action.Quit,
         .Expose => Action.Redraw,
+        .Leave => Action.Nothing,
         .ClipboardChanged => Action.SyncClipboard,
         .Text(text) => Action.Send(bscrcpy.protocol.ControlMsg.Text(text.clone())),
         .Key { down, repeat, sym, mods } => i.key(down, repeat, sym, mods),

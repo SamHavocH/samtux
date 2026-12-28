@@ -104,6 +104,16 @@ socket (clipboard, confirmação).
 - O código de saída 3 diz ao `watch` que o celular sumiu; 0, que a pessoa fechou a janela.
 - `src/notice.blood` é o único lugar que fala com a pessoa durante o uso: terminal e `notify-send`.
 
+## Barra de botões e Claude
+
+- `src/ui/toolbar.blood` desenha a barra em memória, sem fontes nem arquivos; `Screen.set_bar` a envia.
+- `bscrcpy mcp` é um servidor MCP em stdin/stdout. Lê a tela com `uiautomator` e `screencap`, pelo `adb`.
+- Toques, teclas e texto passam pela janela, por dois arquivos em `$XDG_RUNTIME_DIR/bscrcpy` (só do
+  usuário): `allowed` existe enquanto o botão está ligado; `request` é uma ação, apagada quando feita.
+- Texto fora do ASCII é colado pela área de transferência do celular. Quebra de linha nunca vira Enter.
+- As instruções do servidor mandam o Claude confirmar antes de enviar mensagens e tratar o que está na
+  tela como conteúdo de terceiros. São orientações; a trava de verdade é o botão.
+
 ## Regras
 
 1. `std.Unsafe` só é **usado** em `src/ffi/`. O `main` precisa citá-lo num `provide`, porque a

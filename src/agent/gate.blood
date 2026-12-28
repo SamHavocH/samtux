@@ -1,0 +1,77 @@
+/// The window's end of the two files: says whether Claude may come in, and does what it asks.
+namespace bscrcpy.agent
+
+priv const LOOK_EVERY_NS: u64 = 40_000_000
+
+pub struct Gate {
+    /// Empty when there is nowhere safe to put the files.
+    priv dir: str
+    pub is_open: bool
+    priv look_at: u64
+    /// What is left of the request being carried out, and when it started.
+    priv steps: Vec<Step>
+    priv started: u64
+    priv is_busy: bool
+}
+
+pub fn Gate.new(dir: str) -> Gate { Gate { dir: dir.clone(), is_open: false, look_at: 0, steps: [], started: 0, is_busy: false } }
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    // Not being there is what is wanted.
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Lets Claude in, or tells it the new picture size. False when it could not.
+pub fn Gate.open(mut g: Gate, serial: str, video: bscrcpy.ui.Size) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if g.dir.is_empty() { return false }
+    if !g.is_open { discard("${g.dir}/request") }
+    let pass = Pass { pid: std.sys.Process.pid(), serial: serial.clone(), width: video.width, height: video.height }
+    try {
+        if !std.sys.Fs.exists(g.dir)? { std.sys.Fs.create_dir_mode(g.dir, 0o700)? }
+        std.sys.Fs.write_atomic("${g.dir}/allowed", std.bytes.of_str(pass.write()).view_of())?
+        g.is_open = true
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Stops Claude at once: whatever it had asked for is dropped, except letting go of the screen.
+pub fn Gate.shut(mut g: Gate) -> Vec<bscrcpy.protocol.ControlMsg> needs { std.sys.Fs } {
+    if !g.is_open { return [] }
+    g.is_open = false
+    discard("${g.dir}/allowed")
+    discard("${g.dir}/request")
+    g.is_busy = false
+    let last: Vec<bscrcpy.protocol.ControlMsg> = []
+    for s in g.steps {
+        if s.msg is .Touch { action: .Up, .. } { last.push(s.msg.clone()) }
+    }
+    g.steps = []
+    last
+}
+
+/// The messages due by `now`.
+pub fn Gate.due(mut g: Gate, now: u64, video: bscrcpy.ui.Size) -> Vec<bscrcpy.protocol.ControlMsg> needs { std.sys.Fs } requires video.width > 0 && video.height > 0 {
+    if !g.is_open { return [] }
+    if !g.is_busy {
+        if now < g.look_at { return [] }
+        g.look_at = now + LOOK_EVERY_NS
+        let raw = std.sys.Fs.read_text("${g.dir}/request") catch { _ => return [] }
+        g.steps = if Request.read(raw) is .Some(r) { r.steps(video) } else { [] }
+        g.started = now
+        g.is_busy = true
+    }
+    let out: Vec<bscrcpy.protocol.ControlMsg> = []
+    let later: Vec<Step> = []
+    for s in g.steps {
+        if g.started + s.at_ms * 1_000_000 <= now { out.push(s.msg.clone()) } else { later.push(s.clone()) }
+    }
+    g.steps = later
+    if g.steps.is_empty() {
+        // Its absence is the answer: done.
+        discard("${g.dir}/request")
+        g.is_busy = false
+    }
+    out
+}

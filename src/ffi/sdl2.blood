@@ -56,6 +56,7 @@ pub extern service SdlSys {
     fn destroy_texture(t: TextureRef) = "SDL_DestroyTexture";
     fn update_yuv(t: TextureRef, rect: u64, y: u64, y_pitch: i32, u: u64, u_pitch: i32, v: u64, v_pitch: i32) -> i32 = "SDL_UpdateYUVTexture";
     fn update_nv(t: TextureRef, rect: u64, y: u64, y_pitch: i32, uv: u64, uv_pitch: i32) -> i32 = "SDL_UpdateNVTexture";
+    fn update_pixels(t: TextureRef, rect: u64, @ptr pixels: [u8], pitch: i32) -> i32 = "SDL_UpdateTexture";
     fn start_text() = "SDL_StartTextInput";
     fn clear(r: RendererRef) -> i32 = "SDL_RenderClear";
     fn copy(r: RendererRef, t: TextureRef, src: u64, dst: Rect) -> i32 = "SDL_RenderCopy";
@@ -73,6 +74,8 @@ pub linear struct Display {
     priv window: WindowRef
     priv renderer: RendererRef
     priv texture: Option<(TextureRef, Picture)>
+    /// The strip of buttons and its size.
+    priv bar: Option<(TextureRef, i32, i32)>
 }
 
 @derive(Eq, Show)
@@ -94,6 +97,8 @@ pub service Screen {
     /// Copies the decoder's current picture to the GPU; does nothing when it has none.
     fn upload(mut d: Display, from_decoder: Decoder) fails { ScreenError };
     fn set_title(d: Display, title: str);
+    /// Replaces the strip of buttons at the window's right edge, in ARGB8888. No width takes it away.
+    fn set_bar(mut d: Display, width: i32, height: i32, pixels: [u8]) fails { ScreenError };
     /// Clears the window, draws the picture into `at`, and shows it. A faded picture is an old one.
     fn draw(d: Display, at: Rect, faded: bool) fails { ScreenError };
     fn size(d: Display) -> (i32, i32);
@@ -140,12 +145,13 @@ pub layer Screen.Sdl: Screen needs { SdlSys, std.Unsafe } {
             if made is .None { made = SdlSys.create_renderer(window, -1, 0) }
             let .Some(renderer) = made else { fail sdl_failed("renderer") }
             SdlSys.start_text()
-            Display { window, renderer, texture: .None }
+            Display { window, renderer, texture: .None, bar: .None }
         }
     }
 
     fn close(move d: Display) {
-        let Display { window, renderer, texture } = move d
+        let Display { window, renderer, texture, bar } = move d
+        if bar is .Some((t, _, _)) { SdlSys.destroy_texture(t) }
         if texture is .Some((t, _)) { SdlSys.destroy_texture(t) }
         SdlSys.destroy_renderer(renderer)
         SdlSys.destroy_window(window)
@@ -188,12 +194,29 @@ pub layer Screen.Sdl: Screen needs { SdlSys, std.Unsafe } {
         }
     }
 
+    fn set_bar(mut d: Display, width: i32, height: i32, pixels: [u8]) fails { ScreenError } {
+        if d.bar is .Some((old, _, _)) { SdlSys.destroy_texture(old) }
+        d.bar = .None
+        if width <= 0 || height <= 0 || pixels.len() < width.to_u64() * height.to_u64() * 4 { return }
+        let .Some(strip) = SdlSys.create_texture(d.renderer, FORMAT_ARGB8888, ACCESS_STREAMING, width, height) else {
+            fail sdl_failed("button texture")
+        }
+        d.bar = .Some((strip, width, height))
+        if SdlSys.update_pixels(strip, 0, pixels, width * 4) < 0 { fail sdl_failed("buttons") }
+    }
+
     fn draw(d: Display, at: Rect, faded: bool) fails { ScreenError } {
         if d.texture is .Some((texture, _)) {
             let shade: u8 = if faded { 90 } else { 255 }
             let _ = SdlSys.set_shade(texture, shade, shade, shade)
         }
         paint(d, at)?
+        if d.bar is .Some((strip, width, height)) {
+            let w: i32 = 0
+            let h: i32 = 0
+            SdlSys.window_size(d.window, mut w, mut h)
+            if SdlSys.copy(d.renderer, strip, 0, Rect { x: w - width, y: 0, w: width, h: height }) < 0 { fail sdl_failed("draw buttons") }
+        }
         SdlSys.present(d.renderer)
     }
 

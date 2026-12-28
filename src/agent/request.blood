@@ -1,0 +1,124 @@
+/// How `bscrcpy mcp` and the window talk, through two files in a directory only the person can read:
+/// `allowed` exists while the window's Claude button is on, and `request` holds one action, which
+/// the window removes when it is done. Every touch and key goes through the window, so turning the
+/// button off stops them whatever the other side does. Pure.
+namespace bscrcpy.agent
+
+/// Not the mouse, so that the person can go on using the window.
+priv const POINTER_FINGER: u64 = 0xffff_ffff_ffff_fffe
+priv const MOVE_EVERY_MS: u64 = 16
+priv const MOVE_MS_MAX: u64 = 5000
+/// Longest text the device takes as typing.
+priv const TYPED_MAX: u64 = 300
+
+/// The window that lets Claude in.
+@derive(Eq, Show)
+pub struct Pass {
+    pub pid: u32
+    pub serial: str
+    /// The size positions are measured against.
+    pub width: i32
+    pub height: i32
+}
+
+pub fn Pass.write(p: Pass) -> str { "${p.pid}\t${p.serial}\t${p.width}\t${p.height}\n" }
+
+pub fn Pass.read(text: str) -> Option<Pass> {
+    let f = text.trim().split("\t")
+    if f.len() != 4 { return .None }
+    let pid = std.num.parse_u32(f[0]) catch { _ => return .None }
+    let width = std.num.parse_i32(f[2]) catch { _ => return .None }
+    let height = std.num.parse_i32(f[3]) catch { _ => return .None }
+    if width <= 0 || height <= 0 { return .None }
+    .Some(Pass { pid, serial: f[1].clone(), width, height })
+}
+
+@derive(Eq, Show)
+pub enum Request {
+    /// Down, across in `ms`, up. A tap when both ends are the same.
+    Swipe { x1: i32, y1: i32, x2: i32, y2: i32, ms: u64 }
+    Key { keycode: u32 }
+    Text { text: str }
+}
+
+pub fn Request.write(r: Request) -> str {
+    match r {
+        .Swipe { x1, y1, x2, y2, ms } => "swipe $x1 $y1 $x2 $y2 $ms\n",
+        .Key(keycode) => "key $keycode\n",
+        .Text(text) => "text\n$text",
+    }
+}
+
+pub fn Request.read(raw: str) -> Option<Request> {
+    if raw.starts_with("text\n") { return .Some(Request.Text(std.text.strip_prefix(raw, "text\n") ?? "")) }
+    let f = raw.trim().split(" ")
+    if f[0] == "key" && f.len() == 2 {
+        return .Some(Request.Key(std.num.parse_u32(f[1]) catch { _ => return .None }))
+    }
+    if f[0] != "swipe" || f.len() != 6 { return .None }
+    let at: Vec<i32> = []
+    for i in 1..5u64 { at.push(std.num.parse_i32(f[i]) catch { _ => return .None }) }
+    let ms = std.num.parse_u64(f[5]) catch { _ => return .None }
+    .Some(Request.Swipe { x1: at[0], y1: at[1], x2: at[2], y2: at[3], ms: std.num.min(ms, MOVE_MS_MAX) })
+}
+
+/// One message to the device, and when to send it, counted from the start of the request.
+@derive(Eq, Show)
+pub struct Step {
+    pub at_ms: u64
+    pub msg: bscrcpy.protocol.ControlMsg
+}
+
+priv fn finger(action: bscrcpy.protocol.TouchAction, x: i32, y: i32, video: bscrcpy.ui.Size) -> bscrcpy.protocol.ControlMsg {
+    bscrcpy.protocol.ControlMsg.Touch {
+        action, pointer: POINTER_FINGER,
+        at: bscrcpy.protocol.Position {
+            x: std.num.clamp(x, 0, video.width - 1), y: std.num.clamp(y, 0, video.height - 1),
+            width: video.width.to_u16(), height: video.height.to_u16(),
+        },
+        pressure: if action == bscrcpy.protocol.TouchAction.Up { 0.0 } else { 1.0 },
+        action_button: 0, buttons: 0,
+    }
+}
+
+/// Whether the device can type this for certain: accents and emoji may have no key and get lost,
+/// and a line break would be Enter, which sends the message in many apps.
+priv fn is_typable(text: str) -> bool {
+    if text.len() > TYPED_MAX { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) > 126 { return false }
+    }
+    true
+}
+
+/// The messages that carry a request out.
+pub fn Request.steps(r: Request, video: bscrcpy.ui.Size) -> Vec<Step> requires video.width > 0 && video.height > 0 {
+    match r {
+        .Key(keycode) => [
+            Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.Keycode { action: .Down, keycode, repeat: 0, metastate: 0 } },
+            Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.Keycode { action: .Up, keycode, repeat: 0, metastate: 0 } },
+        ],
+        .Text(text) => if text.is_empty() {
+            []
+        } else if is_typable(text) {
+            [Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.Text(text.clone()) }]
+        } else {
+            [Step { at_ms: 0, msg: bscrcpy.protocol.ControlMsg.SetClipboard { sequence: 0, paste: true, text: text.clone() } }]
+        },
+        .Swipe { x1, y1, x2, y2, ms } => {
+            let out = [Step { at_ms: 0, msg: finger(.Down, x1, y1, video) }]
+            if x1 != x2 || y1 != y2 {
+                let at = MOVE_EVERY_MS
+                while at < ms {
+                    let x = x1.to_i64() + (x2.to_i64() - x1.to_i64()) * at.to_i64() / ms.to_i64()
+                    let y = y1.to_i64() + (y2.to_i64() - y1.to_i64()) * at.to_i64() / ms.to_i64()
+                    out.push(Step { at_ms: at, msg: finger(.Move, x.to_i32(), y.to_i32(), video) })
+                    at += MOVE_EVERY_MS
+                }
+                out.push(Step { at_ms: ms, msg: finger(.Move, x2, y2, video) })
+            }
+            out.push(Step { at_ms: ms, msg: finger(.Up, x2, y2, video) })
+            out
+        }
+    }
+}

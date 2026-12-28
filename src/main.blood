@@ -3,9 +3,9 @@ namespace bscrcpy
 
 /// Mirror and control an Android device over adb.
 @derive(cli.Command)
-@cli.Command(name: "bscrcpy", version: "0.1.0", after_help: "Shortcuts (left Alt or left Super):\n  h home   b back   s recent apps   p power   o device screen on/off\n  v paste  q quit   Up/Down volume\nRight click is back, middle click is home.")
+@cli.Command(name: "bscrcpy", version: "0.1.0", after_help: "Shortcuts (left Alt or left Super):\n  h home   b back   s recent apps   p power   o device screen on/off\n  v paste  q quit   Up/Down volume\n  c let Claude use the phone, or stop it\nRight click is back, middle click is home.")
 pub struct Args {
-    @cli.Command(positional: true, help: "Leave out to mirror now; `pair` pairs a phone over Wi-Fi; `watch` opens the window whenever a paired phone turns wireless debugging on", default: "")
+    @cli.Command(positional: true, help: "Leave out to mirror now; `pair` pairs a phone over Wi-Fi; `watch` opens the window whenever a paired phone turns wireless debugging on; `mcp` lets Claude use the phone while the window's Claude button is on", default: "")
     command: str
     @cli.Command(short: "s", help: "Device serial, when several are connected", default: "")
     serial: str
@@ -47,6 +47,8 @@ pub struct Args {
     server: str
     @cli.Command(help: "Close the window when the connection drops, instead of waiting for the device")
     no_reconnect: bool
+    @cli.Command(help: "Leave out the strip of buttons beside the picture")
+    no_toolbar: bool
     @cli.Command(help: "Show messages as desktop notifications too")
     notify: bool
     @cli.Command(help: "The adb program", default: "adb")
@@ -114,7 +116,12 @@ priv fn run_pair(adb: str) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
     if args.command == "pair" { return run_pair(args.adb) }
-    if !(args.command == "" || args.command == "watch") { return complain("unknown command ${args.command}; use pair or watch") }
+    let agent_dir = if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) && dir.starts_with("/") { "$dir/bscrcpy" } else { "" }
+    if args.command == "mcp" {
+        provide { bscrcpy.adb.Adb.Live(args.adb.clone()) } { mcp(agent_dir) }
+        return 0
+    }
+    if !(args.command == "" || args.command == "watch") { return complain("unknown command ${args.command}; use pair, watch or mcp") }
     let codec: bscrcpy.protocol.VideoCodec = match args.codec {
         "h264" => .H264,
         "h265" => .H265,
@@ -170,6 +177,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     let shown = MirrorOptions {
         backend, screen_off: args.turn_screen_off, screenshot: args.screenshot.clone(), audio_buffer_ms,
         reconnect: !args.no_reconnect && args.screenshot.is_empty(),
+        toolbar: !args.no_toolbar && !args.no_control && args.screenshot.is_empty(),
+        is_portuguese: speaks_portuguese(), agent_dir,
     }
     provide { bscrcpy.adb.Adb.Live(args.adb.clone()) } {
         // Only granted here; every use of it is in `src/ffi/`.

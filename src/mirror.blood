@@ -19,6 +19,11 @@ pub struct MirrorOptions {
     pub audio_buffer_ms: u64 = 50
     /// Keep the window and wait for the phone when the connection drops.
     pub reconnect: bool = false
+    /// The strip of buttons beside the picture.
+    pub toolbar: bool = true
+    pub is_portuguese: bool = false
+    /// Where `bscrcpy mcp` looks for the window that lets it in; empty for nowhere.
+    pub agent_dir: str = ""
 }
 
 /// Why mirroring ended early.
@@ -128,6 +133,13 @@ priv linear struct Mirror {
     is_told: bool
     /// Where a wireless phone last listened.
     address: Option<std.sys.SocketAddr>
+    toolbar: bool
+    is_portuguese: bool
+    hover: Option<bscrcpy.ui.Button>
+    /// What the strip on screen was drawn from.
+    drawn: Option<bscrcpy.ui.BarLook>
+    gate: bscrcpy.agent.Gate
+    serial: str
 }
 
 /// How mirroring ended.
@@ -151,8 +163,9 @@ priv const QUIET_MUTE_NS: u64 = 15_000_000_000
 /// Sessions in a row that may end without a single picture.
 priv const BARREN_MAX: u64 = 3
 
-priv fn Mirror.close(move m: Mirror) needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } {
-    let Mirror { display, decoder, shown: _, input: _, clipboard: _, sequence: _, screen_on: _, dirty: _, stats: _, title: _, faded: _, closed: _, is_told: _, address: _ } = move m
+priv fn Mirror.close(move m: Mirror) needs { std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } {
+    let Mirror { display, decoder, shown: _, input: _, clipboard: _, sequence: _, screen_on: _, dirty: _, stats: _, title: _, faded: _, closed: _, is_told: _, address: _, toolbar: _, is_portuguese: _, hover: _, drawn: _, gate, serial: _ } = move m
+    let _ = gate.shut()
     decoder.close()
     bscrcpy.ffi.Screen.close(move display)
 }
@@ -160,16 +173,72 @@ priv fn Mirror.close(move m: Mirror) needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Scre
 priv fn Mirror.set_faded(mut m: Mirror, faded: bool) needs { bscrcpy.ffi.Screen } {
     m.faded = faded
     m.dirty = true
-    bscrcpy.ffi.Screen.set_title(m.display, if faded { "${m.title} (...)" } else { m.title.clone() })
+    m.name_window()
+}
+
+/// The title says what is going on, or what the button under the pointer does.
+priv fn Mirror.name_window(m: Mirror) needs { bscrcpy.ffi.Screen } {
+    let title = m.title.clone()
+    if m.hover is .Some(b) {
+        title = "$title: ${bscrcpy.ui.button_name(b, m.look(1), m.is_portuguese)}"
+    } else if m.faded {
+        title = "$title (...)"
+    } else if m.gate.is_open {
+        title = "$title + Claude"
+    }
+    bscrcpy.ffi.Screen.set_title(m.display, title)
+}
+
+priv fn Mirror.look(m: Mirror, height: i32) -> bscrcpy.ui.BarLook {
+    bscrcpy.ui.BarLook { height, hover: m.hover, claude_on: m.gate.is_open, screen_on: m.screen_on }
+}
+
+priv fn Mirror.window(m: Mirror) -> bscrcpy.ui.Size needs { bscrcpy.ffi.Screen } {
+    let (width, height) = bscrcpy.ffi.Screen.size(m.display)
+    bscrcpy.ui.Size { width, height }
+}
+
+/// The part of `window` left for the picture.
+priv fn Mirror.room(m: Mirror, window: bscrcpy.ui.Size) -> bscrcpy.ui.Size {
+    if m.toolbar { bscrcpy.ui.Size { width: window.width - bscrcpy.ui.bar_width(window), height: window.height } } else { window }
+}
+
+/// Paints the window, and first the buttons if they changed.
+priv fn Mirror.draw(mut m: Mirror) needs { bscrcpy.ffi.Screen } fails { bscrcpy.ffi.ScreenError } {
+    let window = m.window()
+    if m.toolbar && window.height > 0 {
+        let width = bscrcpy.ui.bar_width(window)
+        let look = m.look(if width > 0 { window.height } else { 0 })
+        if m.drawn != .Some(look) {
+            if look.height > 0 {
+                bscrcpy.ffi.Screen.set_bar(mut m.display, width, look.height, bscrcpy.ui.draw_bar(look))?
+            } else {
+                bscrcpy.ffi.Screen.set_bar(mut m.display, 0, 0, [])?
+            }
+            m.drawn = .Some(look)
+        }
+    }
+    bscrcpy.ffi.Screen.draw(m.display, m.area(), m.faded)?
+    m.dirty = false
+}
+
+/// Lets Claude in or out.
+priv fn Mirror.toggle_claude(mut m: Mirror, control: Option<std.os.Fd>) needs { bscrcpy.ffi.Screen, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if m.gate.is_open {
+        for msg in m.gate.shut() { send(control, msg)? }
+    } else if control is .Some(_) && m.shown is .Some(video) {
+        if !m.gate.open(m.serial, video) { std.sys.Stdio.eprintln("bscrcpy: cannot let Claude in: XDG_RUNTIME_DIR is not usable") }
+    }
+    m.dirty = true
+    m.name_window()
 }
 
 priv fn Mirror.area(m: Mirror) -> bscrcpy.ffi.Rect needs { bscrcpy.ffi.Screen } {
-    let (width, height) = bscrcpy.ffi.Screen.size(m.display)
-    bscrcpy.ui.fit(m.shown ?? bscrcpy.ui.Size { width: 1, height: 1 }, bscrcpy.ui.Size { width, height })
+    bscrcpy.ui.fit(m.shown ?? bscrcpy.ui.Size { width: 1, height: 1 }, m.room(m.window()))
 }
 
 /// Decodes one packet and uploads what came out, following a rotation with the window.
-priv fn Mirror.packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
+priv fn Mirror.packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { std.sys.Fs, std.sys.Process, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
     m.stats.add(media)
     try {
         m.show_packet(media, payload)?
@@ -179,16 +248,19 @@ priv fn Mirror.packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, payloa
     }
 }
 
-priv fn Mirror.show_packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { bscrcpy.ffi.CodecError, bscrcpy.ffi.ScreenError } {
+priv fn Mirror.show_packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { std.sys.Fs, std.sys.Process, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { bscrcpy.ffi.CodecError, bscrcpy.ffi.ScreenError } {
     m.decoder.feed(media, payload)?
     while m.decoder.next_picture()? is .Some(p) {
         let size = bscrcpy.ui.Size { width: p.width, height: p.height }
         if m.shown is .Some(old) && old != size {
-            let (width, height) = bscrcpy.ffi.Screen.size(m.display)
-            let next = bscrcpy.ui.resized(old, bscrcpy.ui.Size { width, height }, size)
-            bscrcpy.ffi.Screen.resize(m.display, next.width, next.height)
+            let window = m.window()
+            let room = m.room(window)
+            let next = bscrcpy.ui.resized(old, room, size)
+            bscrcpy.ffi.Screen.resize(m.display, next.width + window.width - room.width, next.height)
         }
+        let is_new_size = m.shown != .Some(size)
         m.shown = .Some(size)
+        if is_new_size && m.gate.is_open { let _ = m.gate.open(m.serial, size) }
         m.stats.pictures += 1
         if m.faded { m.set_faded(false) }
         bscrcpy.ffi.Screen.upload(mut m.display, m.decoder.handle)?
@@ -197,13 +269,15 @@ priv fn Mirror.show_packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, p
 }
 
 /// Handles every waiting window event. False means the user closed the window.
-priv fn Mirror.events(mut m: Mirror, control: Option<std.os.Fd>) -> bool needs { bscrcpy.ffi.Screen, std.sys.Net } fails { std.sys.IoError } {
+priv fn Mirror.events(mut m: Mirror, control: Option<std.os.Fd>) -> bool needs { bscrcpy.ffi.Screen, std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let raw = std.bytes.Bytes.new()
     while bscrcpy.ffi.Screen.poll(mut raw) {
         let .Some(ev) = bscrcpy.ui.decode_event(raw) else { continue }
         let at = m.area()
         let video = m.shown ?? bscrcpy.ui.Size { width: 1, height: 1 }
-        match m.input.handle(ev, at, video) {
+        let action = m.input.handle(ev, at, video)
+        if m.toolbar { action = m.on_buttons(ev, action) }
+        match action {
             .Nothing => {}
             .Quit => return false,
             .Redraw => m.dirty = true,
@@ -215,13 +289,37 @@ priv fn Mirror.events(mut m: Mirror, control: Option<std.os.Fd>) -> bool needs {
             }
             .ToggleScreen => {
                 m.screen_on = !m.screen_on
+                m.dirty = true
                 send(control, bscrcpy.protocol.ControlMsg.SetDisplayPower(m.screen_on))?
             }
+            .ToggleClaude => m.toggle_claude(control)?,
             .Paste => m.push_clipboard(control, true)?,
             .SyncClipboard => m.push_clipboard(control, false)?,
         }
     }
     true
+}
+
+/// Lets the strip have its events; the rest keep the meaning they have on the picture.
+priv fn Mirror.on_buttons(mut m: Mirror, ev: bscrcpy.ui.InputEvent, otherwise: bscrcpy.ui.Action) -> bscrcpy.ui.Action needs { bscrcpy.ffi.Screen } {
+    let window = m.window()
+    let over: Option<bscrcpy.ui.Button> = match ev {
+        .Motion { x, y, .. } => if m.input.is_touching() { .None } else { bscrcpy.ui.button_at(x, y, window) },
+        .Leave => .None,
+        _ => m.hover,
+    }
+    if over != m.hover {
+        m.hover = over
+        m.dirty = true
+        m.name_window()
+    }
+    if ev is .Button { down, button, x, y } && !m.input.is_touching() && bscrcpy.ui.on_bar(x, window) {
+        // Letting go here may still end a drag that began on the picture.
+        if !down { return otherwise.clone() }
+        if button == bscrcpy.ui.MouseButton.Left && bscrcpy.ui.button_at(x, y, window) is .Some(b) { return bscrcpy.ui.press(b) }
+        return .Nothing
+    }
+    otherwise.clone()
 }
 
 priv fn Mirror.push_clipboard(mut m: Mirror, control: Option<std.os.Fd>, paste: bool) needs { bscrcpy.ffi.Screen, std.sys.Net } fails { std.sys.IoError } {
@@ -273,7 +371,7 @@ priv fn handshake(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bsc
 /// Mirrors until the window closes or the device is gone for good.
 pub fn mirror(move first: bscrcpy.adb.Session, mut link: bscrcpy.adb.Link, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
     let demux = bscrcpy.protocol.Demuxer.new()
-    let opened = try open_first(first.video, mut demux, o)
+    let opened = try open_first(first.video, link.serial, mut demux, o)
     match move opened {
         .Err(e) => {
             first.close()
@@ -301,6 +399,8 @@ pub fn mirror(move first: bscrcpy.adb.Session, mut link: bscrcpy.adb.Link, o: Mi
                     .Some(next) => {
                         let before = m.stats.pictures
                         m.locate(link.serial)
+                        m.serial = link.serial.clone()
+                        if m.gate.is_open && m.shown is .Some(video) { let _ = m.gate.open(m.serial, video) }
                         ended = try m.resume(next, link.serial, o)
                         next.close()
                         if m.stats.pictures == before { barren += 1 } else { barren = 0 }
@@ -354,17 +454,19 @@ priv fn knock(address: Option<std.sys.SocketAddr>) -> Knock needs { std.sys.Net 
 }
 
 /// Opens the window and the decoder for a stream that just shook hands.
-priv fn Mirror.open(title: str, codec: bscrcpy.protocol.VideoCodec, session: bscrcpy.protocol.Session, backend: bscrcpy.decoder.Backend) -> Mirror from {} needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
-    let decoder = bscrcpy.decoder.VideoDecoder.open(codec, backend) catch { e => fail MirrorError.Codec(e) }
+priv fn Mirror.open(title: str, codec: bscrcpy.protocol.VideoCodec, session: bscrcpy.protocol.Session, serial: str, o: MirrorOptions) -> Mirror from {} needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
+    let decoder = bscrcpy.decoder.VideoDecoder.open(codec, o.backend) catch { e => fail MirrorError.Codec(e) }
     errdefer decoder.close()
     let video = bscrcpy.ui.Size { width: session.width.to_i32(), height: session.height.to_i32() }
     let display = bscrcpy.ffi.Screen.open(title, video.width, video.height) catch { e => fail MirrorError.Screen(e) }
     let size = bscrcpy.ui.initial_size(video, bscrcpy.ffi.Screen.usable(display))
-    bscrcpy.ffi.Screen.resize(display, size.width, size.height)
+    bscrcpy.ffi.Screen.resize(display, size.width + if o.toolbar { bscrcpy.ui.BAR_WIDTH } else { 0 }, size.height)
     Mirror {
         display: move display, decoder: move decoder, shown: .None, input: bscrcpy.ui.Input.new(),
         clipboard: "", sequence: 0, screen_on: true, dirty: true, stats: Stats.new(),
         title: title.clone(), faded: false, closed: false, is_told: false, address: .None,
+        toolbar: o.toolbar, is_portuguese: o.is_portuguese, hover: .None, drawn: .None,
+        gate: bscrcpy.agent.Gate.new(o.agent_dir), serial: serial.clone(),
     }
 }
 
@@ -376,9 +478,9 @@ priv fn save_ppm(path: str, shot: bscrcpy.ffi.Shot) needs { std.sys.Fs } fails {
 }
 
 /// Shakes hands with the first session and opens the window for it.
-priv fn open_first(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> Mirror from {} needs { std.sys.Net, std.sys.Stdio, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
+priv fn open_first(video: std.os.Fd, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> Mirror from {} needs { std.sys.Net, std.sys.Stdio, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
     let (codec, session) = greet(video, mut demux)?
-    let m = Mirror.open(demux.device_name, codec, session, o.backend)?
+    let m = Mirror.open(demux.device_name, codec, session, serial, o)?
     std.sys.Stdio.eprintln("${demux.device_name}: ${session.width}x${session.height} ${codec.name()}, decoder ${m.decoder.label}")
     m
 }
@@ -392,7 +494,7 @@ priv fn greet(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bscrcpy
 }
 
 /// Carries on in the same window with a new session.
-priv fn Mirror.resume(mut m: Mirror, next: bscrcpy.adb.Session, serial: str, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
+priv fn Mirror.resume(mut m: Mirror, next: bscrcpy.adb.Session, serial: str, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
     let demux = bscrcpy.protocol.Demuxer.new()
     let _ = greet(next.video, mut demux)?
     m.decoder.restart() catch { e => fail MirrorError.Codec(e) }
@@ -405,7 +507,7 @@ priv fn Mirror.resume(mut m: Mirror, next: bscrcpy.adb.Session, serial: str, o: 
 
 /// Keeps the window alive while looking for the phone. `.None` when the person closed the window
 /// (`closed`), turned wireless debugging off, or waited long enough.
-priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bscrcpy.adb.Session> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Screen } fails { MirrorError } {
+priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bscrcpy.adb.Session> needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Screen } fails { MirrorError } {
     let nobody: Option<std.os.Fd> = .None
     defer bscrcpy.adb.hang_up(move nobody)
     let start = std.sys.Clock.now()
@@ -419,8 +521,7 @@ priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bs
             return .None
         }
         if m.dirty {
-            bscrcpy.ffi.Screen.draw(m.display, m.area(), m.faded) catch { e => fail MirrorError.Screen(e) }
-            m.dirty = false
+            m.draw() catch { e => fail MirrorError.Screen(e) }
         }
         let now = std.sys.Clock.now()
         // By now a phone that was turned off would have said so.
@@ -460,7 +561,7 @@ priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bs
 }
 
 /// Mirrors one session until it or the window ends.
-priv fn session_loop(mut m: Mirror, s: bscrcpy.adb.Session, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
+priv fn session_loop(mut m: Mirror, s: bscrcpy.adb.Session, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
     try {
         run_session(mut m, s.video, s.audio, s.control, serial, mut demux, o)?
     } catch {
@@ -470,7 +571,7 @@ priv fn session_loop(mut m: Mirror, s: bscrcpy.adb.Session, serial: str, mut dem
     }
 }
 
-priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { std.sys.IoError, bscrcpy.ffi.ScreenError, MirrorError } {
+priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { std.sys.IoError, bscrcpy.ffi.ScreenError, MirrorError } {
     if o.screen_off || !m.screen_on {
         m.screen_on = false
         send(control, bscrcpy.protocol.ControlMsg.SetDisplayPower(false))?
@@ -506,9 +607,11 @@ priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, c
             }
         }
         if !m.events(control)? { break }
+        if m.shown is .Some(video) {
+            for msg in m.gate.due(std.sys.Clock.now(), video) { send(control, msg)? }
+        }
         if m.dirty {
-            bscrcpy.ffi.Screen.draw(m.display, m.area(), m.faded)?
-            m.dirty = false
+            m.draw()?
             if !o.screenshot.is_empty() {
                 if bscrcpy.ffi.Screen.capture(m.display)? is .Some(shot) {
                     save_ppm(o.screenshot, shot)?

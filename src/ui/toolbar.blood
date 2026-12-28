@@ -1,0 +1,170 @@
+/// The strip of buttons beside the picture: where they are and how they look. Pure.
+namespace bscrcpy.ui
+
+pub const BAR_WIDTH: i32 = 48
+priv const CELL: i32 = 46
+priv const TOP: i32 = 6
+/// Side of the square each icon is drawn in.
+priv const ICON: i32 = 24
+/// A window narrower than this is all picture.
+priv const BAR_MIN_WINDOW: i32 = 160
+
+@derive(Copy, Eq, Show)
+pub enum Button {
+    /// Lets Claude see and use the phone, or stops it.
+    Claude
+    Back
+    Home
+    Recents
+    VolumeUp
+    VolumeDown
+    /// The phone's own screen, on or off.
+    Screen
+}
+
+pub const BUTTONS: [Button; 7] = [.Claude, .Back, .Home, .Recents, .VolumeUp, .VolumeDown, .Screen]
+
+/// Everything the strip's looks depend on.
+@derive(Copy, Eq, Show)
+pub struct BarLook {
+    pub height: i32
+    pub hover: Option<Button>
+    pub claude_on: bool
+    pub screen_on: bool
+}
+
+pub fn bar_width(window: Size) -> i32 { if window.width < BAR_MIN_WINDOW { 0 } else { BAR_WIDTH } }
+
+/// The button under a window point.
+pub fn button_at(x: i32, y: i32, window: Size) -> Option<Button> {
+    let left = window.width - bar_width(window)
+    if x < left || x >= window.width || y < TOP { return .None }
+    let i = ((y - TOP) / CELL).to_u64()
+    if i >= BUTTONS.len() || TOP + (i.to_i32() + 1) * CELL > window.height { return .None }
+    .Some(BUTTONS[i])
+}
+
+/// Whether a window point is on the strip, button or not.
+pub fn on_bar(x: i32, window: Size) -> bool { x >= window.width - bar_width(window) && x < window.width }
+
+/// What a button does, for the window's title while the pointer is on it.
+pub fn button_name(b: Button, look: BarLook, is_portuguese: bool) -> str {
+    let (pt, en) = match b {
+        .Claude => if look.claude_on { ("Parar o Claude", "Stop Claude") } else { ("Deixar o Claude usar o celular", "Let Claude use the phone") },
+        .Back => ("Voltar", "Back"),
+        .Home => ("Início", "Home"),
+        .Recents => ("Apps recentes", "Recent apps"),
+        .VolumeUp => ("Aumentar o volume", "Volume up"),
+        .VolumeDown => ("Diminuir o volume", "Volume down"),
+        .Screen => if look.screen_on { ("Apagar a tela do celular", "Turn the phone's screen off") } else { ("Acender a tela do celular", "Turn the phone's screen on") },
+    }
+    if is_portuguese { pt } else { en }
+}
+
+/// Icons are strokes on a 24 by 24 grid.
+@derive(Copy)
+priv enum Stroke {
+    Line { ax: f32, ay: f32, bx: f32, by: f32 }
+    Ring { x: f32, y: f32, r: f32 }
+}
+
+priv fn line(ax: f32, ay: f32, bx: f32, by: f32) -> Stroke { Stroke.Line { ax, ay, bx, by } }
+
+priv fn speaker() -> Vec<Stroke> {
+    [line(3.0, 9.5, 3.0, 14.5), line(3.0, 9.5, 6.5, 9.5), line(3.0, 14.5, 6.5, 14.5), line(6.5, 9.5, 11.0, 5.5),
+        line(6.5, 14.5, 11.0, 18.5), line(11.0, 5.5, 11.0, 18.5)]
+}
+
+priv fn strokes(b: Button, look: BarLook) -> Vec<Stroke> {
+    match b {
+        // A burst of rays.
+        .Claude => [line(12.0, 3.0, 12.0, 21.0), line(3.0, 12.0, 21.0, 12.0), line(5.6, 5.6, 18.4, 18.4), line(18.4, 5.6, 5.6, 18.4)],
+        .Back => [line(15.0, 5.0, 8.0, 12.0), line(8.0, 12.0, 15.0, 19.0)],
+        .Home => [Stroke.Ring { x: 12.0, y: 12.0, r: 7.0 }],
+        .Recents => [line(7.0, 6.0, 7.0, 18.0), line(12.0, 6.0, 12.0, 18.0), line(17.0, 6.0, 17.0, 18.0)],
+        .VolumeUp => {
+            let out = speaker()
+            out.push(line(15.0, 12.0, 21.0, 12.0))
+            out.push(line(18.0, 9.0, 18.0, 15.0))
+            out
+        }
+        .VolumeDown => {
+            let out = speaker()
+            out.push(line(15.0, 12.0, 21.0, 12.0))
+            out
+        }
+        .Screen => {
+            let out = [line(7.0, 3.0, 17.0, 3.0), line(7.0, 21.0, 17.0, 21.0), line(7.0, 3.0, 7.0, 21.0), line(17.0, 3.0, 17.0, 21.0)]
+            if look.screen_on { out.push(line(11.0, 18.0, 13.0, 18.0)) } else { out.push(line(4.0, 20.0, 20.0, 4.0)) }
+            out
+        }
+    }
+}
+
+priv fn distance(s: Stroke, x: f32, y: f32) -> f32 {
+    match s {
+        .Ring { x: cx, y: cy, r } => (((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt() - r).abs(),
+        .Line { ax, ay, bx, by } => {
+            let dx = bx - ax
+            let dy = by - ay
+            let along = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)
+            let t = std.f32.min(std.f32.max(along, 0.0), 1.0)
+            let ox = x - ax - t * dx
+            let oy = y - ay - t * dy
+            (ox * ox + oy * oy).sqrt()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Color { r: f32, g: f32, b: f32 }
+
+priv const GROUND: Color = Color { r: 27.0, g: 29.0, b: 35.0 }
+priv const HOVER: Color = Color { r: 52.0, g: 56.0, b: 66.0 }
+priv const LIT: Color = Color { r: 217.0, g: 119.0, b: 87.0 }
+priv const INK: Color = Color { r: 214.0, g: 217.0, b: 224.0 }
+priv const WHITE: Color = Color { r: 255.0, g: 255.0, b: 255.0 }
+
+priv fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t }
+}
+
+priv fn cover(d: f32) -> f32 { std.f32.min(std.f32.max(0.5 - d, 0.0), 1.0) }
+
+/// Draws the strip, `BAR_WIDTH` by `look.height`, as ARGB8888 in memory order B, G, R, A.
+pub fn draw_bar(look: BarLook) -> std.bytes.Bytes requires look.height > 0 {
+    let out = std.bytes.Bytes.new()
+    let window = Size { width: BAR_MIN_WINDOW, height: look.height }
+    let icons: Vec<Vec<Stroke>> = []
+    for b in BUTTONS { icons.push(strokes(b, look)) }
+    let margin = ((BAR_WIDTH - ICON) / 2).to_f32()
+    for y in 0..look.height {
+        let i = std.num.max(y - TOP, 0) / CELL
+        let top = (TOP + i * CELL).to_f32()
+        for x in 0..BAR_WIDTH {
+            let color = GROUND
+            if button_at(window.width - BAR_WIDTH + x, y, window) is .Some(b) {
+                let px = x.to_f32() + 0.5
+                let py = y.to_f32() + 0.5 - top
+                let is_lit = b == Button.Claude && look.claude_on
+                if is_lit || look.hover == .Some(b) {
+                    // A rounded square: the distance to a smaller square, less the radius.
+                    let half = CELL.to_f32() / 2.0
+                    let qx = std.f32.max((px - BAR_WIDTH.to_f32() / 2.0).abs() - half + 11.0, 0.0)
+                    let qy = std.f32.max((py - half).abs() - half + 11.0, 0.0)
+                    color = mix(color, if is_lit { LIT } else { HOVER }, cover((qx * qx + qy * qy).sqrt() - 9.0))
+                }
+                let near: f32 = 100.0
+                for s in icons[i.to_u64()] {
+                    near = std.f32.min(near, distance(s, px - margin, py - (CELL - ICON).to_f32() / 2.0))
+                }
+                color = mix(color, if is_lit { WHITE } else { INK }, cover(near - 0.95))
+            }
+            out.push_byte(color.b.to_u8())
+            out.push_byte(color.g.to_u8())
+            out.push_byte(color.r.to_u8())
+            out.push_byte(255)
+        }
+    }
+    out
+}

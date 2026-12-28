@@ -44,6 +44,17 @@ o botão, ou rode `bscrcpy`. As opções valem também aqui: `bscrcpy watch --tu
 O pacote também instala o bscrcpy no menu de aplicativos. Com `--notify`, usado pelo menu e pelo
 `watch`, os avisos aparecem como notificações.
 
+### Deixar o Claude usar o celular
+
+A barra ao lado da imagem tem, de cima para baixo: Claude, voltar, início, apps recentes, volume e tela
+do celular (`--no-toolbar` esconde). Para o Claude Code usar o celular, registre o servidor uma vez:
+
+    claude mcp add --scope user celular -- bscrcpy mcp
+
+Depois, abra a janela e ligue o botão do Claude (ou Alt+C). Só enquanto ele está aceso o Claude pode
+ler a tela, tocar, digitar e abrir apps; apagar o botão ou fechar a janela corta tudo na hora. O que
+aparece na tela é enviado ao Claude.
+
 Atalhos com Alt esquerdo ou Super: `H` home, `B` voltar, `S` recentes, `O` tela do celular, `V` colar,
 `↑`/`↓` volume, `Q` sair.
 
