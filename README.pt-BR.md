@@ -42,7 +42,7 @@ cabo pedem Android 11 ou mais novo.
 ```bash
 git clone https://github.com/SamHavocH/samtux.git
 cd samtux/packaging/arch
-makepkg -si
+makepkg -sic
 ```
 
 A compilação baixa o compilador do Blood (140 MB) e o deixa na pasta de compilação.

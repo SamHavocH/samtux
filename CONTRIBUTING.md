@@ -67,6 +67,9 @@ tests/e2e/run.py                  # the whole program against a simulated phone,
 `tests/e2e/run.py` decodes on the CPU. With the right GPU, add the others:
 `tests/e2e/run.py software nvdec vaapi`.
 
+If `blood check` complains about a symbolic link in `packaging/arch/src`, that folder was left by `makepkg`.
+Delete it, or build the package with `makepkg -sic`, which cleans up.
+
 `blood lint` currently prints some style advice. That is expected; just avoid adding more.
 
 If your change touches the connection, the picture, the sound or the controls, please try it on a real

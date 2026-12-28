@@ -42,7 +42,7 @@ Android 11 or newer.
 ```bash
 git clone https://github.com/SamHavocH/samtux.git
 cd samtux/packaging/arch
-makepkg -si
+makepkg -sic
 ```
 
 The build downloads the Blood compiler (140 MB) and leaves it in the build folder.

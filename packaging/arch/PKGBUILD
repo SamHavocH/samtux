@@ -1,4 +1,4 @@
-# Builds the last commit on GitHub: `cd packaging/arch && makepkg -si`.
+# Builds the last commit on GitHub: `cd packaging/arch && makepkg -sic`.
 # It lives here because makepkg would write over the project's own `src/` at the root.
 
 pkgname=samtux-git
