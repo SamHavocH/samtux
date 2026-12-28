@@ -66,7 +66,7 @@ priv fn describe(e: bscrcpy.adb.SessionError) -> str {
     match e {
         .Adb(a) => "adb ${a.command}: ${a.detail}",
         .Pick(p) => match p {
-            .NoDevice => "no device found; connect one with USB debugging on",
+            .NoDevice => "no device found; connect one with USB debugging on (if it is connected, run `adb kill-server` or replug the cable)",
             .NotFound(serial) => "device $serial is not connected",
             .NotReady { serial, state } => "device $serial is $state; accept the debugging prompt on it",
             .Ambiguous(serials) => "several devices ($serials); choose one with --serial",
@@ -135,7 +135,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         control: !args.no_control && !args.probe, stay_awake: args.stay_awake, audio,
     }
     provide { bscrcpy.adb.Adb.Live(args.adb.clone()) } {
-        let serial = bscrcpy.adb.prepare(args.serial, server, args.port, scid) catch { e => return complain(describe(e)) }
+        let serial = bscrcpy.adb.choose(args.serial) catch { e => return complain(describe(e)) }
+        bscrcpy.adb.prepare(serial, server, args.port, scid) catch { e => return complain(describe(e)) }
         let started = try bscrcpy.adb.Session.start(args.adb, serial, args.port, scid, options)
         bscrcpy.adb.close_tunnel(serial, args.port)
         match move started {

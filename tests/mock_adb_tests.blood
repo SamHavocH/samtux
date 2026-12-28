@@ -24,14 +24,42 @@ test "prepare pushes, then forwards" {
     let log = Shared.new(Mutex.new<Vec<str>>([]))
     defer log.release_mutex()
     provide { bscrcpy.adb.Adb.Recorded(ONE.clone(), log.share()) } {
-        assert bscrcpy.adb.prepare("", "/srv/scrcpy-server", 27183, 0x0abc_def1)? == "ABC123"
+        bscrcpy.adb.prepare("ABC123", "/srv/scrcpy-server", 27183, 0x0abc_def1)?
     }
     let seen = log.with_mutex { v => v.clone() }
     assert seen == [
-        "devices",
         "-s ABC123 push /srv/scrcpy-server /data/local/tmp/bscrcpy-server.jar",
         "-s ABC123 forward tcp:27183 localabstract:scrcpy_0abcdef1",
     ]
+}
+
+/// `adb devices` that answers these device lines in turn, then keeps repeating the last.
+layer Waking(move answers: Vec<str>, move asked: Shared<Mutex<u64>>): bscrcpy.adb.Adb {
+    fn run(args: Vec<str>) -> str fails { bscrcpy.adb.AdbError } {
+        let n = asked.with_mutex { count => {
+            count += 1
+            count - 1
+        } }
+        "List of devices attached\n${answers[std.num.min(n, answers.len() - 1)]}\n"
+    }
+}
+
+test "a phone that adb is still waking up is waited for" {
+    let asked = Shared.new(Mutex.new<u64>(0))
+    defer asked.release_mutex()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, Waking(["", "P\toffline", "P\tunauthorized", "P\tunauthorized", "P\tdevice"], asked.share()) } {
+        assert bscrcpy.adb.choose("")? == "P"
+    }
+    assert asked.with_mutex { n => n } == 5
+}
+
+test "a phone that never gets ready is given up on" {
+    let asked = Shared.new(Mutex.new<u64>(0))
+    defer asked.release_mutex()
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, Waking(["P\tunauthorized"], asked.share()) } {
+        assert (try bscrcpy.adb.choose("")) is .Err(.Pick(.NotReady { .. }))
+        assert (try bscrcpy.adb.choose("other")) is .Err(.Pick(.NotFound(_)))
+    }
 }
 
 test "server arguments" {

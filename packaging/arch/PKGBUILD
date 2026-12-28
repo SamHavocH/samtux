@@ -1,4 +1,4 @@
-# Builds the last commit of this checkout: `cd packaging/arch && makepkg -si`.
+# Builds the last commit on GitHub: `cd packaging/arch && makepkg -si`.
 # It lives here because makepkg would write over the project's own `src/` at the root.
 
 pkgname=bscrcpy-git
@@ -6,6 +6,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Mirror and control an Android device over adb, written in Blood'
 arch=('x86_64')
+url='https://github.com/SamHavocH/bscrcpy'
 # This is the license of the bundled scrcpy-server; bscrcpy itself does not state one yet.
 license=('Apache-2.0')
 # makepkg pins the FFmpeg libraries to the major versions used in the build. The program reads
@@ -16,7 +17,7 @@ provides=('bscrcpy')
 conflicts=('bscrcpy')
 _blood=0.0.25
 # Blood is not packaged, so the official toolchain is used from the build directory and left there.
-source=("bscrcpy::git+file://$(realpath "$startdir/../..")"
+source=("bscrcpy::git+$url.git"
         "https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-x86_64.tar.gz")
 noextract=("blood-$_blood-linux-x86_64.tar.gz")
 sha256sums=('SKIP'

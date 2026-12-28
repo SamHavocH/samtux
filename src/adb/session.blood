@@ -69,16 +69,50 @@ pub fn server_args(serial: str, scid: u32, o: ServerOptions) -> Vec<str> {
     args
 }
 
-/// Pushes the server and opens `tcp:port`; answers the serial of the device in use.
-pub fn prepare(wanted: str, server_file: str, port: u16, scid: u32) -> str from {} needs { Adb } fails { SessionError } {
+priv const PICK_PAUSE_NS: u64 = 250_000_000
+
+/// How many times to look again after this answer. A just started `adb` first misses the phone and
+/// then calls it unauthorized for a few seconds; and a person needs time to accept the prompt.
+priv fn patience(e: PickError) -> u64 {
+    match e {
+        .NoDevice | .NotFound(_) => 20,
+        .NotReady { .. } => 120,
+        .Ambiguous(_) => 0,
+    }
+}
+
+/// The serial of the device to use, waiting for it to become ready.
+pub fn choose(wanted: str) -> str from {} needs { Adb, std.sys.Clock, std.sys.Stdio } fails { SessionError } {
+    let tries: u64 = 0
+    let told = ""
+    loop {
+        let listing = Adb.run(["devices"]) catch { e => fail SessionError.Adb(e) }
+        match try pick_device(parse_devices(listing), wanted) {
+            .Ok(serial) => return serial.clone(),
+            .Err(e) => {
+                if tries >= patience(e) { fail SessionError.Pick(e.clone()) }
+                let news = match e {
+                    .NotReady { state, .. } => if state == "unauthorized" { "waiting for the device; accept the debugging prompt on it if there is one" } else { "waiting for the device, which is $state" },
+                    _ => "waiting for a device",
+                }
+                if news != told {
+                    std.sys.Stdio.eprintln("bscrcpy: $news")
+                    told = news
+                }
+            }
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.nanos(PICK_PAUSE_NS))
+    }
+}
+
+/// Pushes the server and opens `tcp:port` to the device.
+pub fn prepare(serial: str, server_file: str, port: u16, scid: u32) needs { Adb } fails { SessionError } {
     try {
-        let serial = pick_device(parse_devices(Adb.run(["devices"])?), wanted)?
         let _ = Adb.run(["-s", serial.clone(), "push", server_file.clone(), DEVICE_SERVER_PATH.clone()])?
         let _ = Adb.run(["-s", serial.clone(), "forward", "tcp:$port", "localabstract:${socket_name(scid)}"])?
-        serial
     } catch {
-        AdbError { command, detail } => fail SessionError.Adb(AdbError { command, detail }),
-        e => fail SessionError.Pick(e),
+        e => fail SessionError.Adb(e),
     }
 }
 
