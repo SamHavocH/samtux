@@ -23,11 +23,31 @@ import time
 
 DIR = os.environ["FAKE_ADB_DIR"]
 FRAMES = int(os.environ.get("FAKE_FRAMES", "30"))
-CODECS = {"h264": (b"h264", "libx264"), "h265": (b"h265", "libx265")}
+CODECS = {"h264": (b"h264", "libx264"), "h265": (b"h265", "libx265"),
+          "av1": (b"\0av1", "libaom-av1")}
+
+
+def av1_units(size):
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=60", "-frames:v", str(FRAMES),
+         "-pix_fmt", "yuv420p", "-c:v", "libaom-av1", "-usage", "realtime", "-cpu-used", "8", "-row-mt", "1",
+         "-lag-in-frames", "0", "-g", "15", "-b:v", "4M", "-f", "ivf", "-"], stdout=subprocess.PIPE, check=True).stdout
+    # The `av1C` record that a real phone sends first; it is not decodable.
+    yield True, False, b"\x81\x08\x0c\x00"
+    raw = raw[32:]
+    i = 0
+    while raw:
+        n = struct.unpack("<I", raw[:4])[0]
+        yield False, i % 15 == 0, raw[12:12 + n]
+        raw = raw[12 + n:]
+        i += 1
 
 
 def access_units(codec, size):
     """Encodes a test clip and yields (is_config, is_key, bytes) as MediaCodec would."""
+    if codec == "av1":
+        yield from av1_units(size)
+        return
     lib = CODECS[codec][1]
     extra = ["-x265-params", "log-level=none"] if lib == "libx265" else []
     raw = subprocess.run(

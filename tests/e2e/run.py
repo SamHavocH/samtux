@@ -2,7 +2,7 @@
 """End-to-end check of the built binary against fake_adb.py, without a phone or a visible window.
 
 Usage: tests/e2e/run.py [software|nvdec|vaapi ...]   (default: software)
-Needs ffmpeg with libx264/libx265 and a C compiler.
+Needs ffmpeg with libx264/libx265/libaom and a C compiler.
 """
 import math
 import os
@@ -81,7 +81,7 @@ def main():
     check("tunnel is removed", f"forward --remove tcp:{PORT}" in calls, calls)
 
     for decoder in sys.argv[1:] or ["software"]:
-        for codec in ("h264", "h265"):
+        for codec in ("h264", "h265", "av1"):
             r = run("--decoder", decoder, "--codec", codec)
             check(f"{decoder} {codec}: every frame decoded, rotation included",
                   r.returncode == 0 and "60 frames" in r.stderr and "60 decoded" in r.stderr, r)

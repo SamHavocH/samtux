@@ -93,6 +93,8 @@ socket (clipboard, confirmação).
    libavutil **61** e libswresample **7**. `Codec.open` e `Sound.open` recusam outra versão maior; ao migrar, reconfira os `offsetof`.
 5. Decodificação por GPU usa o decoder nativo + `hw_device_ctx`. Não use os `*_cuvid`: seguram
    frames e quebram quando a tela gira.
+6. O config packet do AV1 (`av1C`) não é stream e não vai para o decoder. O decoder AV1 do FFmpeg
+   não troca de resolução na GPU; por isso `VideoDecoder.new_session` o reabre a cada sessão.
 
 ## Roadmap
 
@@ -100,7 +102,8 @@ socket (clipboard, confirmação).
 - [x] **Fase 2:** decodificação por CPU, NVDEC e VAAPI
 - [x] **Fase 3:** janela SDL2, textura YUV/NV12, rotação
 - [x] **Fase 4:** teclado, toque, scroll, clipboard nos dois sentidos
-- [ ] **Validar com um aparelho físico** (até aqui, só com o celular falso de `tests/e2e/`)
+- [x] **Validar com um aparelho físico:** Galaxy S25 (Android 17), 28/12/2026. H.264, H.265 e AV1 em
+      CPU, NVDEC e VAAPI, com rotação; som nos quatro codecs; toque, texto, clipboard, tela apagada
 - [x] **Fase 5:** áudio (Opus, AAC, FLAC, PCM), `--stay-awake`, `--turn-screen-off`, `PKGBUILD`
 
 ## Desenvolvimento

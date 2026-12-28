@@ -37,6 +37,8 @@ pub linear struct VideoDecoder {
     pub handle: bscrcpy.ffi.Decoder
     /// The decoder in use, for messages.
     pub label: str
+    /// What `handle` was opened with.
+    priv source: Candidate
     priv merges_config: bool
     /// Parameter sets waiting for the next frame.
     priv config: std.bytes.Bytes
@@ -49,7 +51,8 @@ pub fn VideoDecoder.open(codec: bscrcpy.protocol.VideoCodec, backend: Backend) -
         match try bscrcpy.ffi.Codec.open(c.name, c.accel) {
             .Ok(handle) => {
                 return VideoDecoder {
-                    handle: move handle, label: "${c.name} (${c.accel})", merges_config: codec.merges_config(), config: std.bytes.Bytes.new(),
+                    handle: move handle, label: "${c.name} (${c.accel})",
+                    source: Candidate { name: c.name.clone(), accel: c.accel }, merges_config: codec.merges_config(), config: std.bytes.Bytes.new(),
                 }
             }
             .Err(e) => last = e,
@@ -58,9 +61,19 @@ pub fn VideoDecoder.open(codec: bscrcpy.protocol.VideoCodec, backend: Backend) -
     fail last
 }
 
+/// Call when the capture restarts, as on a rotation. FFmpeg's AV1 decoder cannot change size on a
+/// GPU, so it starts over; a restarted capture begins with a key frame, so nothing is lost.
+pub fn VideoDecoder.new_session(mut d: VideoDecoder) needs { bscrcpy.ffi.Codec } fails { bscrcpy.ffi.CodecError } {
+    if d.merges_config || d.source.accel is .Cpu { return }
+    let fresh = bscrcpy.ffi.Codec.open(d.source.name, d.source.accel)?
+    bscrcpy.ffi.Codec.close(std.mem.replace(mut d.handle, move fresh))
+}
+
 /// Feeds one packet. Afterwards call `next_picture` until it answers `.None`.
 pub fn VideoDecoder.feed(mut d: VideoDecoder, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { bscrcpy.ffi.Codec } fails { bscrcpy.ffi.CodecError } {
-    if media.is_config && d.merges_config {
+    if media.is_config {
+        // AV1's is an `av1C` record, not stream data, and repeats what every key frame carries.
+        if !d.merges_config { return }
         d.config.clear()
         d.config.push_bytes(payload)
         return
@@ -74,6 +87,6 @@ pub fn VideoDecoder.next_picture(mut d: VideoDecoder) -> Option<bscrcpy.ffi.Pict
 }
 
 pub fn VideoDecoder.close(move d: VideoDecoder) needs { bscrcpy.ffi.Codec } {
-    let VideoDecoder { handle, label: _, merges_config: _, config: _ } = move d
+    let VideoDecoder { handle, label: _, source: _, merges_config: _, config: _ } = move d
     bscrcpy.ffi.Codec.close(move handle)
 }

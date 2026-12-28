@@ -293,7 +293,11 @@ priv fn run_mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<s
     let live = true
     while live {
         while next_event(mut demux)? is .Some(ev) {
-            if ev is .Packet(media) { m.packet(media, demux.payload())? }
+            match ev {
+                .Packet(media) => m.packet(media, demux.payload())?,
+                .Session(_) => m.decoder.new_session() catch { e => fail MirrorError.Codec(e) },
+                .Ready(_) | .AudioReady(_) => {}
+            }
         }
         if !m.events(control)? { break }
         if m.dirty {
