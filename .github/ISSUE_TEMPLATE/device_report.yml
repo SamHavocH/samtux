@@ -1,0 +1,36 @@
+name: Phone report
+description: Tell us how samtux runs on your phone, even if everything works
+title: "Phone report: "
+body:
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version
+      placeholder: Galaxy S25, Android 17
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Distribution, desktop and GPU
+      placeholder: Arch, KDE on Wayland, NVIDIA RTX 3060
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What worked?
+      description: Leave out what you did not try, and mention it below.
+      options:
+        - label: Picture
+        - label: Sound
+        - label: Mouse and keyboard
+        - label: Clipboard
+        - label: Pairing with the QR code
+        - label: Opening by itself
+        - label: Reconnecting after the Wi-Fi dropped
+  - type: textarea
+    id: notes
+    attributes:
+      label: What did not work, or was not tried?
+      description: Remove serial numbers, network addresses and anything private.

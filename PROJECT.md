@@ -1,160 +1,152 @@
-# samtux — Cliente scrcpy em Blood
+# How samtux works
 
-> **Status:** experimental / MVP
-> **Linguagem:** Blood 0.0.25
-> **Alvo:** Linux x86-64 (Arch / CachyOS)
-> **Estratégia:** cliente nativo em Blood falando com o `scrcpy-server` **5.1** oficial via ADB.
+> **Status:** experimental
+> **Language:** Blood 0.0.25
+> **Target:** Linux x86-64
+> **Approach:** a native client that talks to the official `scrcpy-server` **5.1** over adb
 
-O servidor (captura e codificação no Android) é o binário oficial. O projeto implementa o lado
-Linux: orquestração do ADB, demuxer, decodificação via FFmpeg, janela SDL2, som, teclado, mouse e
+The server, which captures and encodes on Android, is the official binary. This project is the Linux
+side: driving adb, demuxing, decoding with FFmpeg, the SDL2 window, sound, keyboard, mouse and
 clipboard.
 
-## Arquitetura
+To set up and send changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Architecture
 
 ```text
- adb push / forward / shell          TCP 127.0.0.1:27183 (túnel adb)
-        src/adb/                      vídeo │           ▲ controle
+ adb push / forward / shell          TCP 127.0.0.1:27183 (adb tunnel)
+        src/adb/                      video │           ▲ control
             │                               ▼           │
-            │                     src/protocol/  (puro, sem `needs`)
+            │                     src/protocol/  (pure, no `needs`)
             ▼                               │           ▲
-  scrcpy-server no Android                  ▼           │
-                              src/decoder/ ─► src/ffi/ffmpeg   src/ui/ (puro)
+  scrcpy-server on Android                  ▼           │
+                              src/decoder/ ─► src/ffi/ffmpeg   src/ui/ (pure)
                                                   │             ▲
-                                                  ▼             │ eventos
+                                                  ▼             │ events
                                             src/ffi/sdl2 ───────┘
 ```
 
-O som segue o mesmo caminho por um segundo socket: `src/protocol/` → `src/audio/` →
-`src/ffi/sound` (FFmpeg, libswresample e a fila de áudio do SDL2).
+Sound takes the same path through a second socket: `src/protocol/` → `src/audio/` → `src/ffi/sound`
+(FFmpeg, libswresample and SDL2's audio queue).
 
-`src/mirror.blood` é o loop: uma única thread alterna entre os sockets (`std.sys.Poll`, no máximo
-4 ms de espera) e a janela.
+`src/mirror.blood` is the loop: a single thread alternates between the sockets (`std.sys.Poll`, waiting
+at most 4 ms) and the window.
 
-| Caminho | Papel |
+| Path | Role |
 |---|---|
-| `package.blood` | manifesto (Blood não usa `blood.toml`), símbolos e bibliotecas C |
-| `src/main.blood` | CLI, mensagens de erro, montagem dos serviços |
-| `src/mirror.blood` | loop de espelhamento e modo `--probe` |
-| `src/pair.blood`, `src/watch.blood` | pareamento por QR e abertura automática |
-| `src/adb/` | serviço `Adb`, escolha do dispositivo, ciclo de vida da sessão |
-| `src/protocol/` | cabeçalhos, demuxer incremental, mensagens de controle |
-| `src/audio/` | canal de som, player e regulador de latência (o regulador é puro) |
-| `src/ffi/` | FFmpeg, libswresample e SDL2; único lugar que usa `std.Unsafe` |
-| `src/decoder/` | escolha do decoder e junção do config packet |
-| `src/ui/` | geometria, decodificação de `SDL_Event`, atalhos |
-| `tests/*_tests.blood` | testes unitários e de propriedade |
-| `tests/e2e/` | celular falso + runner de ponta a ponta |
-| `packaging/` | `PKGBUILD` do Arch, serviço do systemd, entrada do menu e ícone |
+| `package.blood` | manifest (Blood has no `blood.toml`), C symbols and libraries |
+| `src/main.blood` | command line, error messages, putting the services together |
+| `src/mirror.blood` | the mirroring loop and `--probe` |
+| `src/pair.blood`, `src/watch.blood` | QR pairing and automatic opening |
+| `src/notice.blood` | messages to the person: terminal and notifications |
+| `src/mcp.blood`, `src/agent/` | the MCP server, and the gate that lets Claude in |
+| `src/adb/` | the `Adb` service, choosing the device, the session's life cycle |
+| `src/protocol/` | headers, incremental demuxer, control messages |
+| `src/audio/` | sound channel, player and latency regulator (the regulator is pure) |
+| `src/ffi/` | FFmpeg, libswresample and SDL2; the only place that uses `std.Unsafe` |
+| `src/decoder/` | choosing the decoder and joining the config packet |
+| `src/ui/` | geometry, decoding `SDL_Event`, shortcuts, the button strip |
+| `tests/*_tests.blood` | unit and property tests |
+| `tests/e2e/` | simulated phone and end-to-end runner |
+| `packaging/` | Arch `PKGBUILD`, systemd service, menu entry and icon |
 
-## Protocolo (scrcpy 5.1)
+## Protocol (scrcpy 5.1)
 
-O protocolo do scrcpy é interno e muda entre versões; o servidor recusa cliente de outra versão. Ao
-atualizar `assets/scrcpy-server`, atualize `SERVER_VERSION` e reconfira `app/src/demuxer.c` e
-`app/src/control_msg.c` da mesma tag.
+scrcpy's protocol is internal and changes between versions; the server refuses a client of another
+version. When updating `assets/scrcpy-server`, update `SERVER_VERSION` and check `app/src/demuxer.c` and
+`app/src/control_msg.c` again, from the same tag.
 
-1. O cliente abre o socket de vídeo; o servidor manda **1 byte** `0x00`. `adb forward` aceita a
-   conexão mesmo sem ninguém ouvindo, então só esse byte prova que o servidor subiu.
-2. O cliente abre os sockets de **áudio** e de **controle**, nessa ordem e só se foram pedidos. Só
-   depois de todos os sockets o servidor continua.
-3. Socket de vídeo: **nome** (64 bytes, preenchido com `\0`) e **codec id** (`u32` BE).
-4. Cabeçalhos de 12 bytes, em loop:
-   * **Sessão** (bit 63 = 1): largura e altura `u32` BE nos bytes 4 e 8. Chega no início e **a cada
-     rotação**. Não tem payload.
-   * **Mídia** (bit 63 = 0): bit 62 = config, bit 61 = keyframe, bits 0..60 = PTS em µs; depois
-     `u32` BE com o tamanho e o payload.
+1. The client opens the video socket and the server sends **one byte**, `0x00`. `adb forward` accepts
+   connections even with nobody listening, so only that byte proves that the server is up.
+2. The client opens the **audio** and **control** sockets, in that order and only if they were asked
+   for. The server goes on only after it has every socket.
+3. Video socket: the **name** (64 bytes, padded with `\0`) and the **codec id** (`u32` BE).
+4. 12-byte headers, in a loop:
+   * **Session** (bit 63 = 1): width and height, `u32` BE, at bytes 4 and 8. It comes at the start and
+     **on every rotation**. It has no payload.
+   * **Media** (bit 63 = 0): bit 62 = config, bit 61 = keyframe, bits 0..60 = PTS in µs; then a `u32` BE
+     with the size, and the payload.
 
-Socket de áudio: só o **codec id** (`u32` BE; 0 = o aparelho não consegue capturar, 1 = erro no
-encoder) e cabeçalhos de mídia. Sempre 48 kHz estéreo. O config packet é ignorado, como no cliente
-oficial.
+Audio socket: only the **codec id** (`u32` BE; 0 = the device cannot capture, 1 = encoder error) and
+media headers. Always 48 kHz stereo. The config packet is ignored, as in the official client.
 
-Controle: `INJECT_KEYCODE` 0, `INJECT_TEXT` 1, `INJECT_TOUCH_EVENT` 2, `INJECT_SCROLL_EVENT` 3,
-`BACK_OR_SCREEN_ON` 4, `SET_CLIPBOARD` 9, `SET_DISPLAY_POWER` 10. O dispositivo responde no mesmo
-socket (clipboard, confirmação).
+Control: `INJECT_KEYCODE` 0, `INJECT_TEXT` 1, `INJECT_TOUCH_EVENT` 2, `INJECT_SCROLL_EVENT` 3,
+`BACK_OR_SCREEN_ON` 4, `SET_CLIPBOARD` 9, `SET_DISPLAY_POWER` 10. The device answers on the same socket
+(clipboard, acknowledgement).
 
-> A v2.x, descrita na primeira versão desta spec, usava bit 63 = config, bit 62 = keyframe e
-> mandava a resolução uma única vez, junto do codec id. É incompatível com o servidor atual.
+> Descriptions of v2.x do not apply: there, bit 63 was config, bit 62 was keyframe, and the resolution
+> came only once, next to the codec id.
 
-## Som
+## Sound
 
-- Os relógios do celular e do PC divergem. `src/audio/regulator.blood` mede o nível médio da fila e
-  estica ou encolhe o som em até 2 % (`swr_set_compensation`) para manter o atraso em
-  `--audio-buffer`: 50 ms, ou 120 ms em FLAC, cujos blocos têm 85 ms.
-- Falha de som nunca derruba o vídeo. O socket continua sendo lido e descartado, porque o servidor
-  encerra a sessão inteira se um socket ficar cheio.
-- `--probe`, `--screenshot` e `--no-audio` não capturam som. Nos outros casos o celular fica mudo
-  enquanto espelha, a não ser com `--audio-dup` (Android 13+).
+- The phone's clock and the PC's drift apart. `src/audio/regulator.blood` measures the average level of
+  the queue and stretches or shrinks the sound by up to 2% (`swr_set_compensation`) to keep the delay at
+  `--audio-buffer`: 50 ms, or 120 ms with FLAC, whose blocks last 85 ms.
+- A sound failure never takes the video down. The socket is still read and thrown away, because the
+  server ends the whole session if one socket fills up.
+- `--probe`, `--screenshot` and `--no-audio` do not capture sound. Otherwise the phone is silent while
+  mirroring, unless `--audio-dup` is given (Android 13+).
 
-## Sem cabo
+## Without a cable
 
-- `samtux pair` mostra o QR `WIFI:T:ADB;S:<nome>;P:<senha>;;` (desenhado pelo `qrencode`). O celular
-  que o lê anuncia `_adb-tls-pairing._tcp` com aquele nome, e aí basta `adb pair`. Depois disso o
-  servidor do `adb` reconecta sozinho sempre que o celular aparece na rede.
-- `samtux watch` acompanha `host:track-devices` no servidor do `adb` e, quando chega um celular por
-  Wi-Fi com a tela acesa, abre outro processo do samtux e espera ele terminar. A tela acesa separa o
-  toque no botão de um celular que voltou à rede sozinho.
-- O mesmo celular no cabo e no Wi-Fi conta como um só; o cabo tem preferência.
+- `samtux pair` shows the QR `WIFI:T:ADB;S:<name>;P:<password>;;`, drawn by `qrencode`. The phone that
+  reads it announces `_adb-tls-pairing._tcp` under that name, and then `adb pair` is enough. From then on
+  the adb server reconnects by itself whenever the phone shows up on the network.
+- `samtux watch` follows `host:track-devices` on the adb server. When a phone arrives over Wi-Fi with its
+  screen on, it starts another samtux process and waits for it. The screen being on tells a tap on the
+  button from a phone that came back to the network by itself.
+- The same phone on cable and Wi-Fi counts as one, and the cable is preferred.
 
-## Conexão perdida
+## Lost connection
 
-- A janela sobrevive à sessão: `mirror` troca de `Session` e mantém `Mirror`. O decodificador recomeça.
-- Por Wi-Fi, a conexão pode morrer sem fechar. Depois de 4 s sem nenhum dado (15 s sem som), o samtux
-  pergunta ao celular se ele está vivo e, se não, manda o `adb` largar a conexão.
-- Botão desligado: a porta do celular recusa a conexão, e a janela fecha. Fora de alcance: ninguém
-  responde, e a janela espera até 1 minuto.
-- O código de saída 3 diz ao `watch` que o celular sumiu; 0, que a pessoa fechou a janela.
-- `src/notice.blood` é o único lugar que fala com a pessoa durante o uso: terminal e `notify-send`.
+- The window outlives the session: `mirror` swaps the `Session` and keeps the `Mirror`. The decoder
+  starts again.
+- Over Wi-Fi, a connection can die without closing. After 4 s without any data (15 s without sound),
+  samtux asks the phone whether it is alive and, if not, tells adb to drop the connection.
+- Button turned off: the phone's port refuses the connection, and the window closes. Out of reach: nobody
+  answers, and the window waits up to a minute.
+- Exit code 3 tells `watch` that the phone went away; 0, that the person closed the window.
 
-## Barra de botões e Claude
+## Button strip and Claude
 
-- `src/ui/toolbar.blood` desenha a barra em memória, sem fontes nem arquivos; `Screen.set_bar` a envia.
-- `samtux mcp` é um servidor MCP em stdin/stdout. Lê a tela com `uiautomator` e `screencap`, pelo `adb`.
-- Toques, teclas e texto passam pela janela, por dois arquivos em `$XDG_RUNTIME_DIR/samtux` (só do
-  usuário): `allowed` existe enquanto o botão está ligado; `request` é uma ação, apagada quando feita.
-- Texto fora do ASCII é colado pela área de transferência do celular. Quebra de linha nunca vira Enter.
-- As instruções do servidor mandam o Claude confirmar antes de enviar mensagens e tratar o que está na
-  tela como conteúdo de terceiros. São orientações; a trava de verdade é o botão.
+- `src/ui/toolbar.blood` draws the strip in memory, without fonts or files; `Screen.set_bar` uploads it.
+- `samtux mcp` is an MCP server on stdin/stdout. It reads the screen with `uiautomator` and `screencap`,
+  through adb.
+- Taps, keys and text go through the window, by way of two files in `$XDG_RUNTIME_DIR/samtux`, which only
+  the user can read: `allowed` exists while the button is on; `request` is one action, removed when done.
+- Text outside ASCII is pasted through the phone's clipboard. A line break never becomes Enter.
+- The server's instructions tell Claude to confirm before sending messages and to treat what is on the
+  screen as other people's content. That is guidance; the real lock is the button.
 
-## Regras
+## Rules
 
-1. `std.Unsafe` só é **usado** em `src/ffi/`. O `main` precisa citá-lo num `provide`, porque a
-   linguagem não deixa outro lugar concedê-lo, mas não faz nada com ele.
-2. `src/protocol/` e `src/ui/` são puros: nenhuma função com `needs`.
-3. Sockets, processo `adb`, decoder e janela são `linear` e fechados com `defer`/`errdefer`.
-4. O layout de `AVPacket`, `AVFrame` e `AVCodecContext` foi conferido com libavcodec **63**,
-   libavutil **61** e libswresample **7**. `Codec.open` e `Sound.open` recusam outra versão maior; ao migrar, reconfira os `offsetof`.
-5. Decodificação por GPU usa o decoder nativo + `hw_device_ctx`. Não use os `*_cuvid`: seguram
-   frames e quebram quando a tela gira.
-6. O config packet do AV1 (`av1C`) não é stream e não vai para o decoder. O decoder AV1 do FFmpeg
-   não troca de resolução na GPU; por isso `VideoDecoder.new_session` o reabre a cada sessão.
+1. `std.Unsafe` is **used** only in `src/ffi/`. `main` has to name it in a `provide`, because the
+   language allows it to be granted nowhere else, but does nothing with it.
+2. `src/protocol/` and `src/ui/` are pure: no function has `needs`.
+3. Sockets, the `adb` process, the decoder and the window are `linear` and closed with
+   `defer`/`errdefer`.
+4. The layouts of `AVPacket`, `AVFrame` and `AVCodecContext` were checked against libavcodec **63**,
+   libavutil **61** and libswresample **7**. `Codec.open` and `Sound.open` refuse any other major version;
+   when migrating, check every `offsetof` again.
+5. GPU decoding uses the native decoder with `hw_device_ctx`. Do not use the `*_cuvid` decoders: they
+   hold frames back and break when the screen rotates.
+6. AV1's config packet (`av1C`) is not part of the stream and does not go to the decoder. FFmpeg's AV1
+   decoder cannot change resolution on the GPU, so `VideoDecoder.new_session` reopens it every session.
 
-## Roadmap
+## Tested on a real phone
 
-- [x] **Fase 1:** projeto, ADB, handshake, demuxer, `--probe`, testes de fragmentação e corrupção
-- [x] **Fase 2:** decodificação por CPU, NVDEC e VAAPI
-- [x] **Fase 3:** janela SDL2, textura YUV/NV12, rotação
-- [x] **Fase 4:** teclado, toque, scroll, clipboard nos dois sentidos
-- [x] **Validar com um aparelho físico:** Galaxy S25 (Android 17), 28/12/2026. H.264, H.265 e AV1 em
-      CPU, NVDEC e VAAPI, com rotação; som nos quatro codecs; toque, texto, clipboard, tela apagada
-- [ ] **Sem cabo:** `pair` e `watch` prontos; falta ler o QR com um celular de verdade
-- [x] **Fase 5:** áudio (Opus, AAC, FLAC, PCM), `--stay-awake`, `--turn-screen-off`, `PKGBUILD`
+One phone so far: Galaxy S25, Android 17, December 2026.
 
-## Desenvolvimento
+- [x] H.264, H.265 and AV1 on CPU, NVDEC and VAAPI, with rotation
+- [x] Sound in all four codecs
+- [x] Touch, text, clipboard and phone screen off
+- [x] Automatic opening, closing and reconnection over Wi-Fi
+- [x] Claude reading the screen
+- [ ] Reading the QR code of `samtux pair`
+- [ ] Claude tapping and typing
 
-```bash
-sudo pacman -S --needed clang lld ffmpeg sdl2-compat android-tools
-export PATH="$HOME/.blood/bin:$PATH"      # fish: fish_add_path ~/.blood/bin
+## Bundled server
 
-blood check && blood test && blood lint
-mkdir -p build && blood build -o build/samtux
-tests/e2e/run.py software nvdec           # sem celular e sem abrir janela
-```
-
-Pacote do Arch, feito a partir do **último commit no GitHub** (baixa o toolchain do Blood, 140 MB):
-
-```bash
-cd packaging/arch && makepkg -si
-```
-
-`assets/scrcpy-server` é o `scrcpy-server-v5.1` oficial (Apache-2.0, texto em
+`assets/scrcpy-server` is the official `scrcpy-server-v5.1` (Apache-2.0, text in
 `assets/LICENSE.scrcpy-server`), SHA-256
 `7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739`.

@@ -1,0 +1,53 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Portuguese, as you prefer. Before posting, remove serial numbers, network addresses and anything private from logs and screenshots.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include what you expected and the steps to make it happen again.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command and output
+      description: The command you ran and everything it printed. For the automatic opening, use `journalctl --user -u samtux-watch -n 30`.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version
+      placeholder: Galaxy S25, Android 17
+    validations:
+      required: true
+  - type: input
+    id: computer
+    attributes:
+      label: Distribution, desktop and GPU
+      placeholder: Arch, KDE on Wayland, NVIDIA RTX 3060
+    validations:
+      required: true
+  - type: dropdown
+    id: link
+    attributes:
+      label: How is the phone connected?
+      options:
+        - USB cable
+        - Wi-Fi
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: samtux version
+      description: The package version (`pacman -Q samtux-git`) or the commit you built.
+    validations:
+      required: true
