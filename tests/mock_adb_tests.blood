@@ -42,12 +42,14 @@ layer Waking(move answers: Vec<str>, move asked: Shared<Mutex<u64>>): bscrcpy.ad
         } }
         "List of devices attached\n${answers[std.num.min(n, answers.len() - 1)]}\n"
     }
+
+    fn is_alive(serial: str) -> bool { true }
 }
 
 test "a phone that adb is still waking up is waited for" {
     let asked = Shared.new(Mutex.new<u64>(0))
     defer asked.release_mutex()
-    provide { std.sys.Clock.Test, std.sys.Stdio.Null, Waking(["", "P\toffline", "P\tunauthorized", "P\tunauthorized", "P\tdevice"], asked.share()) } {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, bscrcpy.notice.Notice.Terminal, Waking(["", "P\toffline", "P\tunauthorized", "P\tunauthorized", "P\tdevice"], asked.share()) } {
         assert bscrcpy.adb.choose("")? == "P"
     }
     assert asked.with_mutex { n => n } == 5
@@ -56,7 +58,7 @@ test "a phone that adb is still waking up is waited for" {
 test "a phone that never gets ready is given up on" {
     let asked = Shared.new(Mutex.new<u64>(0))
     defer asked.release_mutex()
-    provide { std.sys.Clock.Test, std.sys.Stdio.Null, Waking(["P\tunauthorized"], asked.share()) } {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, bscrcpy.notice.Notice.Terminal, Waking(["P\tunauthorized"], asked.share()) } {
         assert (try bscrcpy.adb.choose("")) is .Err(.Pick(.NotReady { .. }))
         assert (try bscrcpy.adb.choose("other")) is .Err(.Pick(.NotFound(_)))
     }

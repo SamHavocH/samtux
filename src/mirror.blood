@@ -1,6 +1,7 @@
 /// The mirroring loop: one thread waits on the sockets and the window in turn.
 namespace bscrcpy
 
+priv const CONNECTION_REFUSED: i32 = 111
 priv const VIDEO_TOKEN: u64 = 1
 priv const CONTROL_TOKEN: u64 = 2
 priv const AUDIO_TOKEN: u64 = 3
@@ -16,6 +17,8 @@ pub struct MirrorOptions {
     pub screenshot: str = ""
     /// How far the sound is kept behind, to ride out jitter.
     pub audio_buffer_ms: u64 = 50
+    /// Keep the window and wait for the phone when the connection drops.
+    pub reconnect: bool = false
 }
 
 /// Why mirroring ended early.
@@ -117,12 +120,47 @@ priv linear struct Mirror {
     screen_on: bool
     dirty: bool
     stats: Stats
+    title: str
+    /// The connection is gone and the picture on screen is an old one.
+    faded: bool
+    closed: bool
+    /// The person was told that the connection is gone, and not yet that it is back.
+    is_told: bool
+    /// Where a wireless phone last listened.
+    address: Option<std.sys.SocketAddr>
 }
 
+/// How mirroring ended.
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// The person closed the window, or got the screenshot asked for.
+    Closed
+    /// The device went away.
+    Lost
+}
+
+/// How long a lost phone is waited for.
+priv const PATIENCE_NS: u64 = 60_000_000_000
+priv const TELL_AFTER_NS: u64 = 1_500_000_000
+priv const LOOK_EVERY_NS: u64 = 700_000_000
+priv const FRAME_NS: u64 = 16_000_000
+/// Sound never stops coming, not even silence, so a short quiet is already suspect.
+priv const QUIET_NS: u64 = 4_000_000_000
+/// Without sound, a still picture sends nothing for as long as it likes.
+priv const QUIET_MUTE_NS: u64 = 15_000_000_000
+/// Sessions in a row that may end without a single picture.
+priv const BARREN_MAX: u64 = 3
+
 priv fn Mirror.close(move m: Mirror) needs { bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } {
-    let Mirror { display, decoder, shown: _, input: _, clipboard: _, sequence: _, screen_on: _, dirty: _, stats: _ } = move m
+    let Mirror { display, decoder, shown: _, input: _, clipboard: _, sequence: _, screen_on: _, dirty: _, stats: _, title: _, faded: _, closed: _, is_told: _, address: _ } = move m
     decoder.close()
     bscrcpy.ffi.Screen.close(move display)
+}
+
+priv fn Mirror.set_faded(mut m: Mirror, faded: bool) needs { bscrcpy.ffi.Screen } {
+    m.faded = faded
+    m.dirty = true
+    bscrcpy.ffi.Screen.set_title(m.display, if faded { "${m.title} (...)" } else { m.title.clone() })
 }
 
 priv fn Mirror.area(m: Mirror) -> bscrcpy.ffi.Rect needs { bscrcpy.ffi.Screen } {
@@ -152,6 +190,7 @@ priv fn Mirror.show_packet(mut m: Mirror, media: bscrcpy.protocol.MediaHeader, p
         }
         m.shown = .Some(size)
         m.stats.pictures += 1
+        if m.faded { m.set_faded(false) }
         bscrcpy.ffi.Screen.upload(mut m.display, m.decoder.handle)?
         m.dirty = true
     }
@@ -231,14 +270,86 @@ priv fn handshake(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bsc
     }
 }
 
-/// Mirrors until the window closes or the device goes away.
-pub fn mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, o: MirrorOptions) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
-    try {
-        run_mirror(video, audio, control, o)?
-    } catch {
-        std.sys.IoError { kind, path } => fail MirrorError.Io(std.sys.IoError { kind, path }),
-        bscrcpy.ffi.ScreenError { what, detail } => fail MirrorError.Screen(bscrcpy.ffi.ScreenError { what, detail }),
-        e => fail e,
+/// Mirrors until the window closes or the device is gone for good.
+pub fn mirror(move first: bscrcpy.adb.Session, mut link: bscrcpy.adb.Link, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
+    let demux = bscrcpy.protocol.Demuxer.new()
+    let opened = try open_first(first.video, mut demux, o)
+    match move opened {
+        .Err(e) => {
+            first.close()
+            fail e
+        }
+        .Ok(window) => {
+            let m = move window
+            defer m.close()
+            // Learned while the phone is there: it stops announcing itself when turned off.
+            if o.reconnect { m.locate(link.serial) }
+            let ended = try session_loop(mut m, first, link.serial, mut demux, o)
+            first.close()
+            let barren: u64 = 0
+            let end = End.Closed
+            loop {
+                end = settle_end(ended, o.reconnect && barren < BARREN_MAX)?
+                if end == End.Closed || !o.reconnect || barren >= BARREN_MAX { break }
+                m.set_faded(true)
+                let back = m.wait_back(mut link)?
+                match move back {
+                    .None => {
+                        if m.closed { end = End.Closed }
+                        break
+                    }
+                    .Some(next) => {
+                        let before = m.stats.pictures
+                        m.locate(link.serial)
+                        ended = try m.resume(next, link.serial, o)
+                        next.close()
+                        if m.stats.pictures == before { barren += 1 } else { barren = 0 }
+                    }
+                }
+            }
+            std.sys.Stdio.eprintln("${m.stats.text()}, ${m.stats.pictures} decoded")
+            end
+        }
+    }
+}
+
+/// A broken connection is one more way to lose the device, when losing it is not the end.
+priv fn settle_end(ended: Result<End, MirrorError>, forgiving: bool) -> End fails { MirrorError } {
+    match ended {
+        .Ok(end) => end,
+        .Err(e) => if forgiving && (e is .Io(_) | .Protocol(_)) { End.Lost } else { fail e.clone() },
+    }
+}
+
+/// Notes where the phone listens, if it is announcing itself.
+priv fn Mirror.locate(mut m: Mirror, serial: str) needs { bscrcpy.adb.Adb } {
+    if bscrcpy.adb.is_wireless(serial) && wireless_address(serial) is .Some(found) { m.address = .Some(found) }
+}
+
+priv fn wireless_address(serial: str) -> Option<std.sys.SocketAddr> from {} needs { bscrcpy.adb.Adb } {
+    let listing = bscrcpy.adb.Adb.run(["mdns", "services"]) catch { bscrcpy.adb.AdbError { .. } => return .None }
+    let .Some(text) = bscrcpy.adb.connect_address(bscrcpy.adb.parse_services(listing), serial) else { return .None }
+    .Some(std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => return .None })
+}
+
+/// What the phone's wireless debugging port says.
+priv enum Knock {
+    Open
+    /// The phone is on the network with wireless debugging off: nothing is broken, the person
+    /// tapped the button, and there is nothing to wait for.
+    Refused
+    /// Out of reach, or never seen.
+    Silent
+}
+
+priv fn knock(address: Option<std.sys.SocketAddr>) -> Knock needs { std.sys.Net } {
+    let .Some(a) = address else { return .Silent }
+    match try std.sys.Net.connect(a, .Some(std.os.Timespec { sec: 0, nsec: 200_000_000 })) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            .Open
+        }
+        .Err(e) => if e.kind is .Other(CONNECTION_REFUSED) { .Refused } else { .Silent },
     }
 }
 
@@ -253,6 +364,7 @@ priv fn Mirror.open(title: str, codec: bscrcpy.protocol.VideoCodec, session: bsc
     Mirror {
         display: move display, decoder: move decoder, shown: .None, input: bscrcpy.ui.Input.new(),
         clipboard: "", sequence: 0, screen_on: true, dirty: true, stats: Stats.new(),
+        title: title.clone(), faded: false, closed: false, is_told: false, address: .None,
     }
 }
 
@@ -263,13 +375,103 @@ priv fn save_ppm(path: str, shot: bscrcpy.ffi.Shot) needs { std.sys.Fs } fails {
     std.sys.Fs.write(path, out.into_vec())?
 }
 
-priv fn run_mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, o: MirrorOptions) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { std.sys.IoError, bscrcpy.ffi.ScreenError, MirrorError } {
-    let demux = bscrcpy.protocol.Demuxer.new()
-    let (codec, session) = handshake(video, mut demux)?
+/// Shakes hands with the first session and opens the window for it.
+priv fn open_first(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> Mirror from {} needs { std.sys.Net, std.sys.Stdio, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
+    let (codec, session) = greet(video, mut demux)?
     let m = Mirror.open(demux.device_name, codec, session, o.backend)?
-    defer m.close()
     std.sys.Stdio.eprintln("${demux.device_name}: ${session.width}x${session.height} ${codec.name()}, decoder ${m.decoder.label}")
-    if o.screen_off {
+    m
+}
+
+/// `handshake` with its failures in this module's terms.
+priv fn greet(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bscrcpy.protocol.VideoCodec, bscrcpy.protocol.Session) needs { std.sys.Net } fails { MirrorError } {
+    try { handshake(video, mut demux)? } catch {
+        std.sys.IoError { kind, path } => fail MirrorError.Io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+/// Carries on in the same window with a new session.
+priv fn Mirror.resume(mut m: Mirror, next: bscrcpy.adb.Session, serial: str, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
+    let demux = bscrcpy.protocol.Demuxer.new()
+    let _ = greet(next.video, mut demux)?
+    m.decoder.restart() catch { e => fail MirrorError.Codec(e) }
+    // Whatever was held down belongs to the old session.
+    m.input = bscrcpy.ui.Input.new()
+    if m.is_told { bscrcpy.notice.Notice.tell(.Back) }
+    m.is_told = false
+    session_loop(mut m, next, serial, mut demux, o)?
+}
+
+/// Keeps the window alive while looking for the phone. `.None` when the person closed the window
+/// (`closed`), turned wireless debugging off, or waited long enough.
+priv fn Mirror.wait_back(mut m: Mirror, mut link: bscrcpy.adb.Link) -> Option<bscrcpy.adb.Session> needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Screen } fails { MirrorError } {
+    let nobody: Option<std.os.Fd> = .None
+    defer bscrcpy.adb.hang_up(move nobody)
+    let start = std.sys.Clock.now()
+    let look_at = start
+    // The phone may answer "refused" once while it is only starting over.
+    let refusals: u64 = 0
+    loop {
+        let open = m.events(nobody) catch { e => fail MirrorError.Io(e) }
+        if !open {
+            m.closed = true
+            return .None
+        }
+        if m.dirty {
+            bscrcpy.ffi.Screen.draw(m.display, m.area(), m.faded) catch { e => fail MirrorError.Screen(e) }
+            m.dirty = false
+        }
+        let now = std.sys.Clock.now()
+        // By now a phone that was turned off would have said so.
+        if !m.is_told && now - start > TELL_AFTER_NS {
+            bscrcpy.notice.Notice.tell(.Lost)
+            m.is_told = true
+        }
+        if now - start > PATIENCE_NS {
+            bscrcpy.notice.Notice.tell(.GaveUp)
+            return .None
+        }
+        if now >= look_at {
+            let listing = bscrcpy.adb.Adb.run(["devices"]) ?? ""
+            if bscrcpy.adb.find_again(bscrcpy.adb.parse_devices(listing), link.serial) is .Some(serial) {
+                link.serial = serial
+                match move (try link.connect()) {
+                    .Ok(session) => return .Some(move session),
+                    .Err(_) => {}
+                }
+            } else if bscrcpy.adb.is_wireless(link.serial) {
+                // Asked every time: the phone may come back listening somewhere else.
+                m.locate(link.serial)
+                match knock(m.address) {
+                    // adb does not return by itself to a connection it was told to drop.
+                    .Open => { let _ = try bscrcpy.adb.Adb.run(["connect", link.serial.clone()]) }
+                    .Refused => {
+                        refusals += 1
+                        if refusals >= 2 { return .None }
+                    }
+                    .Silent => refusals = 0,
+                }
+            }
+            look_at = std.sys.Clock.now() + LOOK_EVERY_NS
+        }
+        std.sys.Clock.sleep(std.time.nanos(FRAME_NS))
+    }
+}
+
+/// Mirrors one session until it or the window ends.
+priv fn session_loop(mut m: Mirror, s: bscrcpy.adb.Session, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
+    try {
+        run_session(mut m, s.video, s.audio, s.control, serial, mut demux, o)?
+    } catch {
+        std.sys.IoError { kind, path } => fail MirrorError.Io(std.sys.IoError { kind, path }),
+        bscrcpy.ffi.ScreenError { what, detail } => fail MirrorError.Screen(bscrcpy.ffi.ScreenError { what, detail }),
+        e => fail e,
+    }
+}
+
+priv fn run_session(mut m: Mirror, video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, serial: str, mut demux: bscrcpy.protocol.Demuxer, o: MirrorOptions) -> End needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Clock, bscrcpy.adb.Adb, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { std.sys.IoError, bscrcpy.ffi.ScreenError, MirrorError } {
+    if o.screen_off || !m.screen_on {
         m.screen_on = false
         send(control, bscrcpy.protocol.ControlMsg.SetDisplayPower(false))?
     }
@@ -291,6 +493,10 @@ priv fn run_mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<s
     let inbox = std.bytes.Bytes.new()
     let listening = control is .Some(_)
     let live = true
+    // Only Wi-Fi can go quiet without the connection ending.
+    let watched = o.reconnect && bscrcpy.adb.is_wireless(serial)
+    let heard_at = std.sys.Clock.now()
+    let quiet_limit = if audio is .Some(_) { QUIET_NS } else { QUIET_MUTE_NS }
     while live {
         while next_event(mut demux)? is .Some(ev) {
             match ev {
@@ -301,7 +507,7 @@ priv fn run_mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<s
         }
         if !m.events(control)? { break }
         if m.dirty {
-            bscrcpy.ffi.Screen.draw(m.display, m.area())?
+            bscrcpy.ffi.Screen.draw(m.display, m.area(), m.faded)?
             m.dirty = false
             if !o.screenshot.is_empty() {
                 if bscrcpy.ffi.Screen.capture(m.display)? is .Some(shot) {
@@ -312,6 +518,20 @@ priv fn run_mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<s
         }
         ready.clear()
         let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(TICK_NS))?
+        if watched {
+            let now = std.sys.Clock.now()
+            if ready.len() > 0 { heard_at = now }
+            if now - heard_at > quiet_limit {
+                if !bscrcpy.adb.Adb.is_alive(serial) {
+                    // adb would go on listing the dead connection, in the way of a new one.
+                    let _ = try bscrcpy.adb.Adb.run(["disconnect", serial.clone()])
+                    live = false
+                    break
+                }
+                heard_at = std.sys.Clock.now()
+                quiet_limit = QUIET_MUTE_NS
+            }
+        }
         for e in ready {
             chunk.clear()
             if e.token.raw == VIDEO_TOKEN {
@@ -335,6 +555,6 @@ priv fn run_mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<s
         }
     }
     if !live { std.sys.Stdio.eprintln(if demux.is_mid_message() { CUT_SHORT } else { "device disconnected" }) }
-    std.sys.Stdio.eprintln("${m.stats.text()}, ${m.stats.pictures} decoded")
     if sound.stats() is .Some(s) { std.sys.Stdio.eprintln(s.text()) }
+    if live { End.Closed } else { End.Lost }
 }

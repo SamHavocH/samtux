@@ -5,6 +5,8 @@ namespace bscrcpy
 @derive(cli.Command)
 @cli.Command(name: "bscrcpy", version: "0.1.0", after_help: "Shortcuts (left Alt or left Super):\n  h home   b back   s recent apps   p power   o device screen on/off\n  v paste  q quit   Up/Down volume\nRight click is back, middle click is home.")
 pub struct Args {
+    @cli.Command(positional: true, help: "Leave out to mirror now; `pair` pairs a phone over Wi-Fi; `watch` opens the window whenever a paired phone turns wireless debugging on", default: "")
+    command: str
     @cli.Command(short: "s", help: "Device serial, when several are connected", default: "")
     serial: str
     @cli.Command(help: "Local TCP port of the adb tunnel", default: "27183")
@@ -43,6 +45,10 @@ pub struct Args {
     screenshot: str
     @cli.Command(help: "The scrcpy-server 5.1 file; found automatically when omitted", default: "")
     server: str
+    @cli.Command(help: "Close the window when the connection drops, instead of waiting for the device")
+    no_reconnect: bool
+    @cli.Command(help: "Show messages as desktop notifications too")
+    notify: bool
     @cli.Command(help: "The adb program", default: "adb")
     adb: str
 }
@@ -73,6 +79,7 @@ priv fn describe(e: bscrcpy.adb.SessionError) -> str {
         },
         .ServerExited => "the device server stopped before connecting; see its messages above",
         .NoAnswer => "the device server did not answer",
+        .NoRandom(code) => "no random numbers: errno $code",
         .Io(io) => "$io",
     }
 }
@@ -86,13 +93,28 @@ priv fn explain(e: MirrorError) -> str {
     }
 }
 
+/// The device went away for good. Tells `watch` that the window was not closed on purpose.
+pub const EXIT_LOST: u8 = 3
+
 priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("bscrcpy: $text")
     1
 }
 
+priv fn run_pair(adb: str) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let random = std.sys.Random.bytes(24) catch { std.os.Errno { code } => return complain("no random numbers: errno $code") }
+    provide { bscrcpy.adb.Adb.Live(adb.clone()) } {
+        match pair(random) {
+            .Some(why) => complain(why),
+            .None => 0,
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
+    if args.command == "pair" { return run_pair(args.adb) }
+    if !(args.command == "" || args.command == "watch") { return complain("unknown command ${args.command}; use pair or watch") }
     let codec: bscrcpy.protocol.VideoCodec = match args.codec {
         "h264" => .H264,
         "h265" => .H265,
@@ -127,40 +149,71 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     let .Some(server) = find_server(args.server) else {
         return complain("scrcpy-server ${bscrcpy.protocol.SERVER_VERSION} not found; pass --server FILE")
     }
-    let random = std.sys.Random.bytes(4) catch { std.os.Errno { code } => return complain("no random numbers: errno $code") }
-    // The server reads the id as a signed 32-bit number.
-    let scid = std.bytes.load_u32_le(random, 0) & 0x7fff_ffff
+    if args.command == "watch" {
+        if args.probe || !args.screenshot.is_empty() || !args.serial.is_empty() {
+            return complain("watch does not go with --probe, --screenshot or --serial")
+        }
+        let again = std.os.args()
+        // Every other option is passed on; `watch` is the only bare word that can be here.
+        again.retain({ a => a != "watch" && a != "--notify" })
+        let adb_port = match std.sys.Env.var("ANDROID_ADB_SERVER_PORT") {
+            .Some(text) => std.num.parse_u16(text) ?? 5037,
+            .None => 5037,
+        }
+        provide { bscrcpy.adb.Adb.Live(args.adb.clone()) } { watch(adb_port, again) }
+        return 0
+    }
     let options = bscrcpy.adb.ServerOptions {
         codec, max_size: args.max_size, max_fps: args.max_fps, bit_rate: args.bit_rate,
         control: !args.no_control && !args.probe, stay_awake: args.stay_awake, audio,
     }
+    let shown = MirrorOptions {
+        backend, screen_off: args.turn_screen_off, screenshot: args.screenshot.clone(), audio_buffer_ms,
+        reconnect: !args.no_reconnect && args.screenshot.is_empty(),
+    }
     provide { bscrcpy.adb.Adb.Live(args.adb.clone()) } {
-        let serial = bscrcpy.adb.choose(args.serial) catch { e => return complain(describe(e)) }
-        bscrcpy.adb.prepare(serial, server, args.port, scid) catch { e => return complain(describe(e)) }
-        let started = try bscrcpy.adb.Session.start(args.adb, serial, args.port, scid, options)
-        bscrcpy.adb.close_tunnel(serial, args.port)
-        match move started {
-            .Err(e) => complain(describe(e)),
-            .Ok(session) => {
-                defer session.close()
-                try {
-                    if args.probe {
-                        probe(session.video, args.frames)?
-                    } else {
-                        // Only granted here; every use of it is in `src/ffi/`.
-                        provide { std.Unsafe } {
-                            provide { bscrcpy.ffi.Native } {
-                                mirror(session.video, session.audio, session.control, MirrorOptions {
-                                    backend, screen_off: args.turn_screen_off, screenshot: args.screenshot.clone(),
-                                    audio_buffer_ms,
-                                })?
-                            }
-                        }
-                    }
-                    0
-                } catch {
-                    e => complain(explain(e)),
+        // Only granted here; every use of it is in `src/ffi/`.
+        provide { std.Unsafe } {
+            provide { bscrcpy.ffi.Native } {
+                if args.notify {
+                    provide { bscrcpy.notice.Notice.Desktop(speaks_portuguese(), "bscrcpy-${std.sys.Process.pid()}") } { run(args, server, options, shown) }
+                } else {
+                    provide { bscrcpy.notice.Notice.Terminal } { run(args, server, options, shown) }
                 }
+            }
+        }
+    }
+}
+
+priv fn speaks_portuguese() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if std.sys.Env.var(name) is .Some(value) && !value.is_empty() { return value.starts_with("pt") }
+    }
+    false
+}
+
+priv fn report(text: str) -> u8 needs { bscrcpy.notice.Notice } {
+    bscrcpy.notice.Notice.tell(.Problem(text.clone()))
+    1
+}
+
+priv fn run(args: Args, server: str, options: bscrcpy.adb.ServerOptions, shown: MirrorOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, bscrcpy.adb.Adb, bscrcpy.notice.Notice, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } {
+    let serial = bscrcpy.adb.choose(args.serial) catch { e => return report(describe(e)) }
+    let link = bscrcpy.adb.Link { adb: args.adb.clone(), serial, server: server.clone(), port: args.port, options }
+    match move (try link.connect_first(args.serial)) {
+        .Err(e) => report(describe(e)),
+        .Ok(session) => {
+            if args.probe {
+                let seen = try probe(session.video, args.frames)
+                session.close()
+                return match seen {
+                    .Ok(_) => 0,
+                    .Err(e) => report(explain(e)),
+                }
+            }
+            match try mirror(move session, mut link, shown) {
+                .Ok(end) => if end == End.Lost && shown.reconnect { EXIT_LOST } else { 0 },
+                .Err(e) => report(explain(e)),
             }
         }
     }

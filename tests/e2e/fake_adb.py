@@ -5,7 +5,7 @@
 clip, a rotation, and a landscape clip, encoded by the ffmpeg program. Control bytes received go
 to $FAKE_ADB_DIR/control.bin and every adb command line to $FAKE_ADB_DIR/calls.txt.
 
-Environment: FAKE_ADB_DIR (required), FAKE_FRAMES (per clip, default 30), FAKE_DELAY (seconds
+Environment: FAKE_ADB_DIR (required), FAKE_SESSIONS (the phone disappears after this many), FAKE_FRAMES (per clip, default 30), FAKE_DELAY (seconds
 before the "phone" listens), FAKE_CLIPBOARD (text the phone copies), FAKE_CUT=1 (hang up in the
 middle of a packet), FAKE_GAP (seconds of silence after each clip), FAKE_NO_SOUND=1 (the phone
 cannot capture sound), FAKE_SOUND_GAP=1 (the sound pauses for 300 ms after one second).
@@ -186,7 +186,11 @@ def main():
     with open(f"{DIR}/calls.txt", "a") as f:
         f.write(" ".join(args) + "\n")
     if args == ["devices"]:
-        print("List of devices attached\nFAKE0001\tdevice\n")
+        # After FAKE_SESSIONS connections the phone is gone.
+        with open(f"{DIR}/calls.txt") as f:
+            used = sum(" shell " in line for line in f)
+        gone = used >= int(os.environ.get("FAKE_SESSIONS", "1000"))
+        print("List of devices attached\n" + ("" if gone else "FAKE0001\tdevice\n"))
         return
     args = args[2:]  # -s SERIAL
     if args[0] == "forward" and args[1] != "--remove":

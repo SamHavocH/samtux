@@ -1,0 +1,14 @@
+[Unit]
+Description=Open bscrcpy when a paired phone turns wireless debugging on
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/bscrcpy watch
+Restart=on-failure
+RestartSec=5
+# The adb server started from here is shared with other programs, so it is left running.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

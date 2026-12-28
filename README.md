@@ -1,6 +1,6 @@
 # bscrcpy
 
-Espelha e controla um celular Android no Linux, por cabo USB. É um cliente do
+Espelha e controla um celular Android no Linux, por cabo USB ou Wi-Fi. É um cliente do
 [scrcpy](https://github.com/Genymobile/scrcpy) escrito em [Blood](https://blood-lang.org), que usa o
 `scrcpy-server` 5.1 oficial no aparelho.
 
@@ -26,6 +26,23 @@ bscrcpy                      # vídeo, som e controle
 bscrcpy --turn-screen-off    # com a tela do celular apagada
 bscrcpy --help               # todas as opções e atalhos
 ```
+
+### Sem cabo, por um botão do celular
+
+Com o celular e o PC na mesma rede:
+
+1. Rode `bscrcpy pair` e leia o QR code em Opções do desenvolvedor > Depuração por Wi-Fi > Parear o
+   dispositivo com um código QR. Só é preciso uma vez.
+2. Deixe o PC atento: `systemctl --user enable --now bscrcpy-watch` (ou `bscrcpy watch`).
+3. Em Opções do desenvolvedor > Blocos do desenvolvedor para configurações rápidas, ative "Depuração
+   por Wi-Fi" para o botão aparecer no painel.
+
+Ligar o botão abre a janela; desligar fecha. Se a conexão cair, a janela escurece e espera o celular
+voltar por até 1 minuto (`--no-reconnect` desliga isso). Para reabrir uma janela que você fechou, desligue e ligue
+o botão, ou rode `bscrcpy`. As opções valem também aqui: `bscrcpy watch --turn-screen-off`.
+
+O pacote também instala o bscrcpy no menu de aplicativos. Com `--notify`, usado pelo menu e pelo
+`watch`, os avisos aparecem como notificações.
 
 Atalhos com Alt esquerdo ou Super: `H` home, `B` voltar, `S` recentes, `O` tela do celular, `V` colar,
 `↑`/`↓` volume, `Q` sair.

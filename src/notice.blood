@@ -1,0 +1,62 @@
+/// What the program tells the person: on the terminal, and on the desktop when there is none to see.
+namespace bscrcpy.notice
+
+pub enum Message {
+    NoPhone
+    /// The phone is asking whether to trust this computer.
+    Authorize
+    Waiting { state: str }
+    Lost
+    Back
+    GaveUp
+    /// Anything else, already worded.
+    Problem { text: str }
+}
+
+pub service Notice {
+    fn tell(m: Message);
+}
+
+pub fn english(m: Message) -> str {
+    match m {
+        .NoPhone => "waiting for a device",
+        .Authorize => "waiting for the device; accept the debugging prompt on it if there is one",
+        .Waiting(state) => "waiting for the device, which is $state",
+        .Lost => "connection lost; reconnecting",
+        .Back => "connected again",
+        .GaveUp => "the device did not come back",
+        .Problem(text) => text.clone(),
+    }
+}
+
+pub fn portuguese(m: Message) -> str {
+    match m {
+        .NoPhone => "Procurando o celular. Ligue a depuração por Wi-Fi ou conecte o cabo.",
+        .Authorize => "O celular está pedindo autorização. Aceite o aviso na tela dele.",
+        .Waiting(_) => "Esperando o celular ficar pronto.",
+        .Lost => "A conexão caiu. Reconectando...",
+        .Back => "Conectado de novo.",
+        .GaveUp => "O celular não voltou, então a janela foi fechada.",
+        .Problem(text) => text.clone(),
+    }
+}
+
+/// Only the terminal.
+pub layer Notice.Terminal: Notice needs { std.sys.Stdio } {
+    fn tell(m: Message) { std.sys.Stdio.eprintln("bscrcpy: ${english(m)}") }
+}
+
+/// The terminal and the desktop's notifications. `tag` makes each one replace the one before.
+pub layer Notice.Desktop(is_portuguese: bool, move tag: str): Notice needs { std.sys.Stdio, std.sys.Process } {
+    fn tell(m: Message) {
+        std.sys.Stdio.eprintln("bscrcpy: ${english(m)}")
+        let text = if is_portuguese { portuguese(m) } else { english(m) }
+        let cmd = std.sys.command("notify-send")
+        for a in ["-a", "bscrcpy", "-i", "bscrcpy", "-h", "string:x-canonical-private-synchronous:$tag", "-h", "string:x-dunst-stack-tag:$tag", "--", "bscrcpy", text] {
+            std.sys.arg(mut cmd, a)
+        }
+        std.sys.timeout(mut cmd, 2_000_000_000)
+        // Without a notification service there is nobody to tell.
+        let _ = try std.sys.Process.run_status(cmd)
+    }
+}

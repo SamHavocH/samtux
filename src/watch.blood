@@ -1,0 +1,113 @@
+/// `bscrcpy watch`: opens the window whenever a paired phone turns wireless debugging on.
+namespace bscrcpy
+
+/// A list this old is taken as settled; phones flicker while they connect.
+priv const SETTLE_NS: u64 = 700_000_000
+priv const RETRY_NS: u64 = 3_000_000_000
+
+priv enum WatchError {
+    Io { error: std.sys.IoError }
+    Track { error: bscrcpy.adb.TrackError }
+}
+
+/// Runs until killed. `again` is the command line that mirrors, without `--serial`.
+priv fn watch(adb_port: u16, again: Vec<str>) needs { bscrcpy.adb.Adb, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let arrivals = bscrcpy.adb.Arrivals.new()
+    let complained = false
+    std.sys.Stdio.eprintln("bscrcpy: waiting for a phone to turn wireless debugging on")
+    while true {
+        match try bscrcpy.adb.Adb.run(["start-server"]) {
+            .Ok(_) => match try follow(adb_port, mut arrivals, again) {
+                .Ok(_) => complained = false,
+                .Err(e) => {
+                    if !complained {
+                        std.sys.Stdio.eprintln(match e {
+                            .Io(io) => "bscrcpy: adb server: $io",
+                            .Track(t) => "bscrcpy: adb server: $t",
+                        })
+                    }
+                    complained = true
+                }
+            },
+            .Err(e) => {
+                if !complained { std.sys.Stdio.eprintln("bscrcpy: adb ${e.command}: ${e.detail}") }
+                complained = true
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(RETRY_NS))
+    }
+}
+
+/// One connection to the adb server, until it hangs up.
+priv fn follow(adb_port: u16, mut arrivals: bscrcpy.adb.Arrivals, again: Vec<str>) needs { bscrcpy.adb.Adb, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } fails { WatchError } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(adb_port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let hello = std.bytes.Bytes.new()
+        hello.push_str(bscrcpy.adb.TRACK_REQUEST)
+        std.sys.Net.send(fd, hello)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let inbox = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.new()
+        let ready: Vec<std.sys.PollEvent> = []
+        let is_open = false
+        // Whether something may still be waiting to be opened.
+        let unsettled = false
+        // The last window was closed on purpose: comings and goings behind it open nothing.
+        let is_dismissed = false
+        loop {
+            ready.clear()
+            let wait: Option<u64> = if unsettled { .Some(SETTLE_NS) } else { .None }
+            if std.sys.Poll.wait(mut poller, mut ready, wait)? == 0 {
+                if !unsettled { continue }
+                // Meanwhile the socket collects what happens; the next round reads it all.
+                if is_dismissed {
+                    arrivals.forget()
+                    is_dismissed = false
+                }
+                if arrivals.take() is .Some(serial) { is_dismissed = open_window(serial, again) } else { unsettled = false }
+                continue
+            }
+            chunk.clear()
+            if std.sys.Net.recv_upto(fd, mut chunk, 65_536)? == 0 { return }
+            inbox.push_bytes(chunk)
+            while (bscrcpy.adb.take_listing(mut inbox, mut is_open) catch { e => fail WatchError.Track(e) }) is .Some(listing) {
+                arrivals.see(bscrcpy.adb.parse_devices(listing))
+                unsettled = true
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail WatchError.Io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+/// Mirrors in a process of its own and waits for it, so that nothing there can stop the watch.
+/// Answers whether the person closed the window, as opposed to the phone going away.
+priv fn open_window(serial: str, again: Vec<str>) -> bool needs { bscrcpy.adb.Adb, std.sys.Process, std.sys.Stdio } {
+    // The button was just tapped only if the screen is on. A phone that comes back to the network
+    // on its own, asleep in a pocket, opens nothing.
+    match try bscrcpy.adb.Adb.run(["-s", serial.clone(), "shell", "dumpsys", "power"]) {
+        .Ok(state) => if !state.contains("mWakefulness=Awake") { return false },
+        .Err(_) => return false,
+    }
+    std.sys.Stdio.eprintln("bscrcpy: opening $serial")
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        for a in again { std.sys.arg(mut cmd, a) }
+        std.sys.arg(mut cmd, "--notify")
+        std.sys.arg(mut cmd, "--serial")
+        std.sys.arg(mut cmd, serial)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        })?
+        std.sys.IoChild.wait(move child)? is .Code(0)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bscrcpy: could not open the window: $kind $path")
+            false
+        }
+    }
+}

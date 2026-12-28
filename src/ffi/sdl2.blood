@@ -43,6 +43,8 @@ pub extern service SdlSys {
     fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SDL_SetHint";
     fn create_window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Option<WindowRef> = "SDL_CreateWindow";
     fn destroy_window(w: WindowRef) = "SDL_DestroyWindow";
+    fn set_title(w: WindowRef, title: std.ffi.CStr) = "SDL_SetWindowTitle";
+    fn set_shade(t: TextureRef, r: u8, g: u8, b: u8) -> i32 = "SDL_SetTextureColorMod";
     fn set_window_size(w: WindowRef, width: i32, height: i32) = "SDL_SetWindowSize";
     fn window_size(w: WindowRef, mut width: i32, mut height: i32) = "SDL_GetWindowSize";
     fn usable_bounds(display: i32, mut r: Rect) -> i32 = "SDL_GetDisplayUsableBounds";
@@ -91,8 +93,9 @@ pub service Screen {
     fn close(move d: Display);
     /// Copies the decoder's current picture to the GPU; does nothing when it has none.
     fn upload(mut d: Display, from_decoder: Decoder) fails { ScreenError };
-    /// Clears the window, draws the picture into `at`, and shows it.
-    fn draw(d: Display, at: Rect) fails { ScreenError };
+    fn set_title(d: Display, title: str);
+    /// Clears the window, draws the picture into `at`, and shows it. A faded picture is an old one.
+    fn draw(d: Display, at: Rect, faded: bool) fails { ScreenError };
     fn size(d: Display) -> (i32, i32);
     fn resize(d: Display, width: i32, height: i32);
     /// The part of the window's monitor that panels leave free.
@@ -123,6 +126,8 @@ pub layer Screen.Sdl: Screen needs { SdlSys, std.Unsafe } {
         errdefer SdlSys.quit()
         // Smooth scaling, and the click that focuses the window also reaches the phone.
         let _ = SdlSys.set_hint(c"SDL_RENDER_SCALE_QUALITY", c"linear")
+        // Ties the window to the desktop entry, and so to its icon.
+        let _ = SdlSys.set_hint(c"SDL_APP_ID", c"bscrcpy")
         let _ = SdlSys.set_hint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1")
         provide { std.mem.Arena } {
             let c_title = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => c"bscrcpy" }
@@ -176,7 +181,18 @@ pub layer Screen.Sdl: Screen needs { SdlSys, std.Unsafe } {
         if code < 0 { fail sdl_failed("upload") }
     }
 
-    fn draw(d: Display, at: Rect) fails { ScreenError } {
+    fn set_title(d: Display, title: str) {
+        provide { std.mem.Arena } {
+            let c_title = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => return }
+            SdlSys.set_title(d.window, c_title)
+        }
+    }
+
+    fn draw(d: Display, at: Rect, faded: bool) fails { ScreenError } {
+        if d.texture is .Some((texture, _)) {
+            let shade: u8 = if faded { 90 } else { 255 }
+            let _ = SdlSys.set_shade(texture, shade, shade, shade)
+        }
         paint(d, at)?
         SdlSys.present(d.renderer)
     }

@@ -65,6 +65,12 @@ pub fn VideoDecoder.open(codec: bscrcpy.protocol.VideoCodec, backend: Backend) -
 /// GPU, so it starts over; a restarted capture begins with a key frame, so nothing is lost.
 pub fn VideoDecoder.new_session(mut d: VideoDecoder) needs { bscrcpy.ffi.Codec } fails { bscrcpy.ffi.CodecError } {
     if d.merges_config || d.source.accel is .Cpu { return }
+    d.restart()?
+}
+
+/// Forgets everything decoded so far, for a stream that starts from nothing.
+pub fn VideoDecoder.restart(mut d: VideoDecoder) needs { bscrcpy.ffi.Codec } fails { bscrcpy.ffi.CodecError } {
+    d.config.clear()
     let fresh = bscrcpy.ffi.Codec.open(d.source.name, d.source.accel)?
     bscrcpy.ffi.Codec.close(std.mem.replace(mut d.handle, move fresh))
 }

@@ -1,0 +1,143 @@
+/// Pairing over Wi-Fi and noticing when a paired phone turns its wireless debugging on.
+/// Everything here but `pair` is pure.
+namespace bscrcpy.adb
+
+/// A discovered network service, as `adb mdns services` lists it.
+@derive(Eq, Show)
+pub struct Service {
+    pub name: str
+    pub kind: str
+    pub address: str
+}
+
+pub fn parse_services(listing: str) -> Vec<Service> {
+    let out: Vec<Service> = []
+    for line in listing.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 3 { continue }
+        out.push(Service { name: parts[0].trim(), kind: parts[1].trim(), address: parts[2].trim() })
+    }
+    out
+}
+
+/// What the QR code says. The phone answers by announcing a pairing service called `name`, open to
+/// whoever knows `password`.
+pub fn pairing_text(name: str, password: str) -> str {
+    "WIFI:T:ADB;S:$name;P:$password;;"
+}
+
+/// Where the phone that read the code waits to be paired.
+pub fn pairing_address(services: Vec<Service>, name: str) -> Option<str> {
+    for s in services {
+        if s.name == name && s.kind.starts_with("_adb-tls-pairing.") { return .Some(s.address.clone()) }
+    }
+    .None
+}
+
+/// Whether adb reaches this device through wireless debugging.
+pub fn is_wireless(serial: str) -> bool {
+    serial.contains("._adb-tls-connect.")
+}
+
+/// Whether `wireless` is the phone that is also plugged in as `cable`:
+/// `adb-SERIAL-xxxxxx._adb-tls-connect._tcp` and `SERIAL`.
+pub fn is_same_phone(cable: str, wireless: str) -> bool {
+    is_wireless(wireless) && wireless.starts_with("adb-$cable-")
+}
+
+/// The phone's own serial, whichever way it is connected.
+priv fn hardware(serial: str) -> str {
+    if !is_wireless(serial) || !serial.starts_with("adb-") { return serial.clone() }
+    let label = serial.split("._adb-tls-connect.")[0].replace("adb-", "")
+    let parts = label.split("-")
+    if parts.len() < 2 { return label }
+    parts.truncate(parts.len() - 1)
+    std.text.join(parts, "-")
+}
+
+/// The same phone again, ready to use: the way it was connected before, or any other.
+pub fn find_again(devices: Vec<Device>, serial: str) -> Option<str> {
+    for d in devices {
+        if d.state == "device" && d.serial == serial { return .Some(d.serial.clone()) }
+    }
+    for d in devices {
+        if d.state == "device" && hardware(d.serial) == hardware(serial) { return .Some(d.serial.clone()) }
+    }
+    .None
+}
+
+/// Where a wireless device listens, to tell later whether it is off or out of reach.
+pub fn connect_address(services: Vec<Service>, serial: str) -> Option<str> {
+    for s in services {
+        if s.kind.starts_with("_adb-tls-connect.") && serial.starts_with("${s.name}.") { return .Some(s.address.clone()) }
+    }
+    .None
+}
+
+/// Follows the device list and remembers which phones newly became reachable over Wi-Fi.
+pub struct Arrivals {
+    priv present: Vec<str>
+    priv fresh: Vec<str>
+}
+
+pub fn Arrivals.new() -> Arrivals { Arrivals { present: [], fresh: [] } }
+
+pub fn Arrivals.see(mut a: Arrivals, devices: Vec<Device>) {
+    let now: Vec<str> = []
+    for d in devices {
+        if d.state == "device" && is_wireless(d.serial) { now.push(d.serial.clone()) }
+    }
+    a.fresh.retain({ s => now.contains(s) })
+    for s in now {
+        if !a.present.contains(s) && !a.fresh.contains(s) { a.fresh.push(s.clone()) }
+    }
+    a.present = move now
+}
+
+/// Treats everybody present as already seen.
+pub fn Arrivals.forget(mut a: Arrivals) { a.fresh = [] }
+
+/// The next phone that arrived and is still there, once for each arrival.
+pub fn Arrivals.take(mut a: Arrivals) -> Option<str> {
+    if a.fresh.is_empty() { return .None }
+    let first = a.fresh[0].clone()
+    a.fresh.retain({ s => s != first })
+    .Some(first)
+}
+
+/// Asks the adb server for the device list now and at every change.
+pub const TRACK_REQUEST: str = "0012host:track-devices"
+
+@derive(Copy, Eq, Show)
+pub enum TrackError {
+    /// The adb server said no, or something else is listening on its port.
+    Refused
+    BadLength
+}
+
+/// Takes one whole listing off the front of the server's answer. `is_open` is false until the
+/// server accepted the request.
+pub fn take_listing(mut inbox: std.bytes.Bytes, mut is_open: bool) -> Option<str> from {} fails { TrackError } {
+    if !is_open {
+        if inbox.len() < 4 { return .None }
+        if std.text.from_utf8_lossy(inbox.view_range(0, 4)) != "OKAY" { fail TrackError.Refused }
+        inbox.consume(4)
+        is_open = true
+    }
+    if inbox.len() < 4 { return .None }
+    let size: u64 = 0
+    for i in 0..4u64 {
+        let c = inbox.view_range(i, i + 1)[0]
+        let digit: u8 = match c {
+            x if x >= 48 && x <= 57 => c - 48,
+            x if x >= 97 && x <= 102 => c - 87,
+            x if x >= 65 && x <= 70 => c - 55,
+            _ => fail TrackError.BadLength,
+        }
+        size = size * 16 + digit.to_u64()
+    }
+    if inbox.len() < 4 + size { return .None }
+    let text = std.text.from_utf8_lossy(inbox.view_range(4, 4 + size))
+    inbox.consume(4 + size)
+    .Some(text)
+}

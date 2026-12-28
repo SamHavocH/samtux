@@ -11,6 +11,8 @@ pub struct AdbError {
 /// Runs short `adb` commands to completion and answers their standard output.
 pub service Adb {
     fn run(args: Vec<str>) -> str from {} fails { AdbError };
+    /// Whether the device answers within three seconds. adb may list one it can no longer reach.
+    fn is_alive(serial: str) -> bool;
 }
 
 /// The real program, usually just `adb`.
@@ -29,15 +31,25 @@ pub layer Adb.Live(move program: str): Adb needs { std.sys.Process } {
             std.sys.IoError { kind, .. } => fail AdbError { command: std.text.join(args, " "), detail: "$program: $kind" },
         }
     }
+
+    fn is_alive(serial: str) -> bool {
+        let cmd = std.sys.command(program)
+        for a in ["-s", serial.clone(), "shell", "echo", "alive"] { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 3_000_000_000)
+        let said: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if said is .Some(o) { o.stdout.contains("alive") } else { false }
+    }
 }
 
-/// Records every command and answers `devices` with a fixed listing.
+/// Records every command and answers `devices` with a fixed listing. The device is always alive.
 pub layer Adb.Recorded(move devices: str, move log: Shared<Mutex<Vec<str>>>): Adb {
     fn run(args: Vec<str>) -> str fails { AdbError } {
         let line = std.text.join(args, " ")
         log.with_mutex { seen => seen.push(line.clone()) }
         if line == "devices" { devices.clone() } else { "" }
     }
+
+    fn is_alive(serial: str) -> bool { true }
 }
 
 @derive(Eq, Show)
@@ -83,6 +95,9 @@ pub fn pick_device(devices: Vec<Device>, wanted: str) -> str fails { PickError }
     for d in devices {
         if d.state == "device" { ready.push(d.serial.clone()) }
     }
+    // A phone on the cable and on Wi-Fi is one phone; the cable is faster.
+    let all = ready.clone()
+    ready.retain({ s => !all.any({ other => is_same_phone(other, s) }) })
     if ready.len() > 1 { fail PickError.Ambiguous { serials: std.text.join(ready, ", ") } }
     if ready.len() == 1 { return ready[0].clone() }
     if devices.len() > 0 {

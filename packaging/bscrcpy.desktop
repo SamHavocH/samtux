@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=bscrcpy
+GenericName=Phone screen
+GenericName[pt_BR]=Tela do celular
+Comment=Mirror and control your Android phone
+Comment[pt_BR]=Veja e controle seu celular Android
+Exec=bscrcpy --notify
+Icon=bscrcpy
+Terminal=false
+Categories=Utility;
+Keywords=android;phone;mirror;scrcpy;celular;espelhar;
+StartupNotify=true
+StartupWMClass=bscrcpy

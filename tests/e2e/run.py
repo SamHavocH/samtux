@@ -12,20 +12,39 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="bscrcpy-e2e-"))
 PORT = "27998"
+PROGRAM = os.environ.get("BSCRCPY", ROOT / "build/bscrcpy")
 
 
 def run(*args, **env):
     for name in ("control.bin", "calls.txt"):
         (WORK / name).unlink(missing_ok=True)
     return subprocess.run(
-        [ROOT / "build/bscrcpy", "--adb", HERE / "fake_adb.py", "--port", PORT, *args], cwd=ROOT,
+        [PROGRAM, "--adb", HERE / "fake_adb.py", "--port", PORT, "--no-reconnect", *args], cwd=ROOT,
         env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "FAKE_ADB_DIR": str(WORK), **env},
         capture_output=True, text=True, timeout=60)
+
+
+def reconnecting():
+    """Loses the phone twice; it comes back once, too soon to be worth a message. The window is then closed from outside."""
+    for name in ("control.bin", "calls.txt"):
+        (WORK / name).unlink(missing_ok=True)
+    p = subprocess.Popen(
+        [PROGRAM, "--adb", HERE / "fake_adb.py", "--port", PORT, "--decoder", "software"], cwd=ROOT, text=True,
+        env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "FAKE_ADB_DIR": str(WORK),
+             "FAKE_SESSIONS": "2"}, stderr=subprocess.PIPE)
+    said = ""
+    while "reconnecting" not in said and (line := p.stderr.readline()):
+        said += line
+    time.sleep(2)
+    alive = p.poll() is None
+    p.terminate()
+    return alive, p.wait(10), said + p.stderr.read()
 
 
 def check(name, ok, detail=""):
@@ -123,6 +142,10 @@ def main():
     r = run("--decoder", "software", "--no-audio")
     check("--no-audio", "sound" not in r.stderr and "audio=false" in (WORK / "calls.txt").read_text()
           and "60 decoded" in r.stderr, r)
+
+    alive, code, said = reconnecting()
+    check("the window survives a lost connection and goes on when the phone is back",
+          alive and code == 0 and "connected again" not in said and "120 decoded" in said, (alive, code, said))
 
     so = WORK / "inject.so"
     subprocess.run(["cc", "-shared", "-fPIC", "-o", so, HERE / "inject.c", "-lSDL2", "-lpthread"], check=True)

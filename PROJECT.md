@@ -35,6 +35,7 @@ O som segue o mesmo caminho por um segundo socket: `src/protocol/` → `src/audi
 | `package.blood` | manifesto (Blood não usa `blood.toml`), símbolos e bibliotecas C |
 | `src/main.blood` | CLI, mensagens de erro, montagem dos serviços |
 | `src/mirror.blood` | loop de espelhamento e modo `--probe` |
+| `src/pair.blood`, `src/watch.blood` | pareamento por QR e abertura automática |
 | `src/adb/` | serviço `Adb`, escolha do dispositivo, ciclo de vida da sessão |
 | `src/protocol/` | cabeçalhos, demuxer incremental, mensagens de controle |
 | `src/audio/` | canal de som, player e regulador de latência (o regulador é puro) |
@@ -43,7 +44,7 @@ O som segue o mesmo caminho por um segundo socket: `src/protocol/` → `src/audi
 | `src/ui/` | geometria, decodificação de `SDL_Event`, atalhos |
 | `tests/*_tests.blood` | testes unitários e de propriedade |
 | `tests/e2e/` | celular falso + runner de ponta a ponta |
-| `packaging/arch/` | `PKGBUILD` |
+| `packaging/` | `PKGBUILD` do Arch, serviço do systemd, entrada do menu e ícone |
 
 ## Protocolo (scrcpy 5.1)
 
@@ -83,6 +84,26 @@ socket (clipboard, confirmação).
 - `--probe`, `--screenshot` e `--no-audio` não capturam som. Nos outros casos o celular fica mudo
   enquanto espelha, a não ser com `--audio-dup` (Android 13+).
 
+## Sem cabo
+
+- `bscrcpy pair` mostra o QR `WIFI:T:ADB;S:<nome>;P:<senha>;;` (desenhado pelo `qrencode`). O celular
+  que o lê anuncia `_adb-tls-pairing._tcp` com aquele nome, e aí basta `adb pair`. Depois disso o
+  servidor do `adb` reconecta sozinho sempre que o celular aparece na rede.
+- `bscrcpy watch` acompanha `host:track-devices` no servidor do `adb` e, quando chega um celular por
+  Wi-Fi com a tela acesa, abre outro processo do bscrcpy e espera ele terminar. A tela acesa separa o
+  toque no botão de um celular que voltou à rede sozinho.
+- O mesmo celular no cabo e no Wi-Fi conta como um só; o cabo tem preferência.
+
+## Conexão perdida
+
+- A janela sobrevive à sessão: `mirror` troca de `Session` e mantém `Mirror`. O decodificador recomeça.
+- Por Wi-Fi, a conexão pode morrer sem fechar. Depois de 4 s sem nenhum dado (15 s sem som), o bscrcpy
+  pergunta ao celular se ele está vivo e, se não, manda o `adb` largar a conexão.
+- Botão desligado: a porta do celular recusa a conexão, e a janela fecha. Fora de alcance: ninguém
+  responde, e a janela espera até 1 minuto.
+- O código de saída 3 diz ao `watch` que o celular sumiu; 0, que a pessoa fechou a janela.
+- `src/notice.blood` é o único lugar que fala com a pessoa durante o uso: terminal e `notify-send`.
+
 ## Regras
 
 1. `std.Unsafe` só é **usado** em `src/ffi/`. O `main` precisa citá-lo num `provide`, porque a
@@ -104,6 +125,7 @@ socket (clipboard, confirmação).
 - [x] **Fase 4:** teclado, toque, scroll, clipboard nos dois sentidos
 - [x] **Validar com um aparelho físico:** Galaxy S25 (Android 17), 28/12/2026. H.264, H.265 e AV1 em
       CPU, NVDEC e VAAPI, com rotação; som nos quatro codecs; toque, texto, clipboard, tela apagada
+- [ ] **Sem cabo:** `pair` e `watch` prontos; falta ler o QR com um celular de verdade
 - [x] **Fase 5:** áudio (Opus, AAC, FLAC, PCM), `--stay-awake`, `--turn-screen-off`, `PKGBUILD`
 
 ## Desenvolvimento

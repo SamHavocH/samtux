@@ -35,6 +35,7 @@ pub enum SessionError {
     ServerExited
     /// The tunnel is open but the server never answered.
     NoAnswer
+    NoRandom { code: i32 }
     Io { error: std.sys.IoError }
 }
 
@@ -82,7 +83,7 @@ priv fn patience(e: PickError) -> u64 {
 }
 
 /// The serial of the device to use, waiting for it to become ready.
-pub fn choose(wanted: str) -> str from {} needs { Adb, std.sys.Clock, std.sys.Stdio } fails { SessionError } {
+pub fn choose(wanted: str) -> str from {} needs { Adb, std.sys.Clock, bscrcpy.notice.Notice } fails { SessionError } {
     let tries: u64 = 0
     let told = ""
     loop {
@@ -91,18 +92,57 @@ pub fn choose(wanted: str) -> str from {} needs { Adb, std.sys.Clock, std.sys.St
             .Ok(serial) => return serial.clone(),
             .Err(e) => {
                 if tries >= patience(e) { fail SessionError.Pick(e.clone()) }
-                let news = match e {
-                    .NotReady { state, .. } => if state == "unauthorized" { "waiting for the device; accept the debugging prompt on it if there is one" } else { "waiting for the device, which is $state" },
-                    _ => "waiting for a device",
-                }
-                if news != told {
-                    std.sys.Stdio.eprintln("bscrcpy: $news")
-                    told = news
+                let state = if e is .NotReady { state, .. } { state.clone() } else { "missing" }
+                if state != told {
+                    bscrcpy.notice.Notice.tell(match state {
+                        "missing" => .NoPhone,
+                        "unauthorized" => .Authorize,
+                        _ => .Waiting(state.clone()),
+                    })
+                    told = move state
                 }
             }
         }
         tries += 1
         std.sys.Clock.sleep(std.time.nanos(PICK_PAUSE_NS))
+    }
+}
+
+/// Everything needed to start a session, and to start it again.
+pub struct Link {
+    pub adb: str
+    pub serial: str
+    pub server: str
+    pub port: u16
+    pub options: ServerOptions
+}
+
+/// `connect`, trying again when adb was still listing a connection that had died: finding out is
+/// what makes adb drop it.
+pub fn Link.connect_first(mut l: Link, wanted: str) -> Session needs { Adb, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, bscrcpy.notice.Notice } fails { SessionError } {
+    for _ in 0..2u64 {
+        match move (try l.connect()) {
+            .Ok(session) => return move session,
+            .Err(e) => if !(e is .Adb(_)) || !is_wireless(l.serial) { fail e.clone() },
+        }
+        let _ = try Adb.run(["disconnect", l.serial.clone()])
+        let _ = try Adb.run(["connect", l.serial.clone()])
+        l.serial = choose(wanted)?
+    }
+    l.connect()?
+}
+
+/// Installs the server on the device, starts it and connects.
+pub fn Link.connect(l: Link) -> Session needs { Adb, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let random = std.sys.Random.bytes(4) catch { std.os.Errno { code } => fail SessionError.NoRandom { code } }
+    // The server reads the id as a signed 32-bit number.
+    let scid = std.bytes.load_u32_le(random, 0) & 0x7fff_ffff
+    prepare(l.serial, l.server, l.port, scid)?
+    let started = try Session.start(l.adb, l.serial, l.port, scid, l.options)
+    close_tunnel(l.serial, l.port)
+    match move started {
+        .Ok(session) => move session,
+        .Err(e) => fail e,
     }
 }
 
@@ -157,7 +197,8 @@ priv fn dial_if(wanted: bool, port: u16) -> Option<std.os.Fd> needs { std.sys.Ne
     .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
 }
 
-priv fn hang_up(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+/// Closes a socket that may not be there.
+pub fn hang_up(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
     match move socket {
         .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => {}
