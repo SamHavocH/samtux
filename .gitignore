@@ -9,3 +9,5 @@
 /bscrcpy
 build/
 __pycache__/
+/packaging/arch/*
+!/packaging/arch/PKGBUILD

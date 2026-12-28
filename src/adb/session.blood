@@ -6,6 +6,15 @@ pub const DEVICE_SERVER_PATH: str = "/data/local/tmp/bscrcpy-server.jar"
 priv const CONNECT_ATTEMPTS: u64 = 100
 priv const CONNECT_PAUSE_NS: u64 = 100_000_000
 
+/// How the device sends its sound.
+@derive(Copy)
+pub struct AudioOptions {
+    pub codec: bscrcpy.protocol.AudioCodec = bscrcpy.protocol.AudioCodec.Opus
+    pub bit_rate: u64 = 0
+    /// Keep playing on the device too (Android 13); apps may opt out of this kind of capture.
+    pub dup: bool = false
+}
+
 /// What the remote server is asked to do. Zero means "let the server decide".
 @derive(Copy)
 pub struct ServerOptions {
@@ -15,6 +24,8 @@ pub struct ServerOptions {
     pub bit_rate: u64 = 0
     pub control: bool = true
     pub stay_awake: bool = false
+    /// `.None` leaves sound on the device.
+    pub audio: Option<AudioOptions> = Option.None
 }
 
 pub enum SessionError {
@@ -34,15 +45,22 @@ pub fn socket_name(scid: u32) -> str {
     "scrcpy_${hex.to_str() ?? ""}"
 }
 
-/// The `adb` arguments that start the server. The audio stream is always off.
+/// The `adb` arguments that start the server.
 pub fn server_args(serial: str, scid: u32, o: ServerOptions) -> Vec<str> {
     let hex = socket_name(scid).replace("scrcpy_", "")
     let args: Vec<str> = [
         "-s", serial.clone(), "shell", "CLASSPATH=$DEVICE_SERVER_PATH", "app_process", "/",
         "com.genymobile.scrcpy.Server", bscrcpy.protocol.SERVER_VERSION.clone(),
-        "scid=$hex", "log_level=info", "tunnel_forward=true", "audio=false",
+        "scid=$hex", "log_level=info", "tunnel_forward=true",
         "video_codec=${o.codec.name()}",
     ]
+    if o.audio is .Some(a) {
+        args.push("audio_codec=${a.codec.name()}")
+        if a.bit_rate > 0 { args.push("audio_bit_rate=${a.bit_rate}") }
+        if a.dup { args.append_move(["audio_source=playback", "audio_dup=true"]) }
+    } else {
+        args.push("audio=false")
+    }
     if o.max_size > 0 { args.push("max_size=${o.max_size}") }
     if o.max_fps > 0 { args.push("max_fps=${o.max_fps}") }
     if o.bit_rate > 0 { args.push("video_bit_rate=${o.bit_rate}") }
@@ -72,6 +90,7 @@ pub fn close_tunnel(serial: str, port: u16) needs { Adb } {
 /// A running server with its sockets.
 pub linear struct Session {
     pub video: std.os.Fd
+    pub audio: Option<std.os.Fd>
     pub control: Option<std.os.Fd>
     priv child: std.sys.IoChild
 }
@@ -88,16 +107,26 @@ pub fn Session.start(adb_program: str, serial: str, port: u16, scid: u32, o: Ser
         errdefer std.sys.IoChild.abort(move child)
         let video = dial_first(mut child, port)?
         errdefer std.sys.Net.close_quiet(move video)
-        // The server accepts every socket before it sends the device name.
-        let control: Option<std.os.Fd> = if o.control {
-            .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
-        } else {
-            .None
-        }
-        Session { video: move video, control: move control, child: move child }
+        // The server accepts every socket, in this order, before it sends the device name.
+        let audio = dial_if(o.audio is .Some(_), port)?
+        errdefer hang_up(move audio)
+        let control = dial_if(o.control, port)?
+        Session { video: move video, audio: move audio, control: move control, child: move child }
     } catch {
         std.sys.IoError { kind, path } => fail SessionError.Io(std.sys.IoError { kind, path }),
         e => fail e,
+    }
+}
+
+priv fn dial_if(wanted: bool, port: u16) -> Option<std.os.Fd> needs { std.sys.Net } fails { std.sys.IoError } {
+    if !wanted { return .None }
+    .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+}
+
+priv fn hang_up(move socket: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move socket {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {}
     }
 }
 
@@ -128,12 +157,10 @@ priv fn try_dial(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
 
 /// Hangs up, which makes the server clean up and exit, and reaps the `adb` process.
 pub fn Session.close(move s: Session) needs { std.sys.Process, std.sys.Net } {
-    let Session { video, control, child } = move s
+    let Session { video, audio, control, child } = move s
     std.sys.Net.close_quiet(move video)
-    match move control {
-        .Some(fd) => std.sys.Net.close_quiet(move fd),
-        .None => {}
-    }
+    hang_up(move audio)
+    hang_up(move control)
     let _ = try child.wait_within(2_000_000_000)
     std.sys.IoChild.abort(move child)
 }

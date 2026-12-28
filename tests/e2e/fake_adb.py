@@ -7,7 +7,10 @@ to $FAKE_ADB_DIR/control.bin and every adb command line to $FAKE_ADB_DIR/calls.t
 
 Environment: FAKE_ADB_DIR (required), FAKE_FRAMES (per clip, default 30), FAKE_DELAY (seconds
 before the "phone" listens), FAKE_CLIPBOARD (text the phone copies), FAKE_CUT=1 (hang up in the
-middle of a packet), FAKE_GAP (seconds of silence after each clip).
+middle of a packet), FAKE_GAP (seconds of silence after each clip), FAKE_NO_SOUND=1 (the phone
+cannot capture sound), FAKE_SOUND_GAP=1 (the sound pauses for 300 ms after one second).
+
+The sound is a 440 Hz tone on the left and 1000 Hz on the right.
 """
 import os
 import re
@@ -55,12 +58,76 @@ def access_units(codec, size):
         unit = []
 
 
+def ogg_packets(raw):
+    """Splits an Ogg file with one stream into its packets."""
+    packet = b""
+    while raw:
+        assert raw[:4] == b"OggS"
+        lacing = raw[27:27 + raw[26]]
+        at = 27 + raw[26]
+        for n in lacing:
+            packet += raw[at:at + n]
+            at += n
+            if n < 255:
+                yield packet
+                packet = b""
+        raw = raw[at:]
+
+
+def sound(codec, seconds=20):
+    """Answers (config or None, packets, frames in each packet) as MediaCodec would make them."""
+    out = {"opus": ["-c:a", "libopus", "-b:a", "128k", "-f", "ogg"], "aac": ["-c:a", "aac", "-f", "adts"],
+           "flac": ["-c:a", "flac", "-sample_fmt", "s16", "-frame_size", "4096", "-f", "ogg"],
+           "raw": ["-f", "s16le"]}[codec]
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+         f"aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*1000*t):s=48000:d={seconds}", *out, "-"],
+        stdout=subprocess.PIPE, check=True).stdout
+    if codec == "raw":
+        return None, [raw[i:i + 4096] for i in range(0, len(raw), 4096)], 1024
+    if codec == "aac":
+        packets = []
+        while raw:
+            size = (raw[3] & 3) << 11 | raw[4] << 3 | raw[5] >> 5
+            packets.append(raw[7:size])
+            raw = raw[size:]
+        return b"\x11\x90", packets, 1024
+    packets = list(ogg_packets(raw))
+    if codec == "opus":
+        return packets[0], packets[2:], 960
+    return packets[0][17:], [p for p in packets if p[0] == 0xff], 4096
+
+
+def play(sock, codec):
+    ids = {"opus": b"opus", "aac": b"\0aac", "flac": b"flac", "raw": b"\0raw"}
+    try:
+        if os.environ.get("FAKE_NO_SOUND"):
+            sock.sendall(b"\0\0\0\0")
+            return
+        config, packets, frames = sound(codec)
+        sock.sendall(ids[codec])
+        if config:
+            sock.sendall(struct.pack(">QI", 1 << 62, len(config)) + config)
+        start = time.monotonic()
+        for i, p in enumerate(packets):
+            at = i * frames / 48000
+            if os.environ.get("FAKE_SOUND_GAP") and at > 1:
+                at += 0.3
+            time.sleep(max(0, start + at - time.monotonic()))
+            sock.sendall(struct.pack(">QI", int(at * 1e6) | 1 << 61, len(p)) + p)
+    except OSError:
+        pass
+
+
 def serve(port, options):
     time.sleep(float(os.environ.get("FAKE_DELAY", "0.3")))
     codec = options.get("video_codec", "h264")
     listener = socket.create_server(("127.0.0.1", port))
     video, _ = listener.accept()
     video.sendall(b"\0")
+    if options.get("audio") != "false":
+        audio, _ = listener.accept()
+        threading.Thread(target=play, args=(audio, options["audio_codec"]), daemon=True).start()
     control = None
     if options.get("control") != "false":
         control, _ = listener.accept()

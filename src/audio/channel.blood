@@ -1,0 +1,87 @@
+/// The audio socket's side of the program. Trouble here ends the sound, never the mirroring.
+namespace bscrcpy.audio
+
+pub linear struct Channel {
+    priv demux: bscrcpy.protocol.Demuxer
+    priv player: Option<Player>
+    priv buffer_ms: u64
+    /// Once true, what arrives is thrown away. It must still be read: the server gives up on the
+    /// whole session when a socket stays full.
+    priv is_over: bool
+}
+
+/// Nothing is opened until the device says which codec it will send.
+pub fn Channel.new(buffer_ms: u64) -> Channel {
+    Channel { demux: bscrcpy.protocol.Demuxer.audio(), player: .None, buffer_ms, is_over: false }
+}
+
+/// Plays what the socket delivered. Answers why the sound stopped, once, if it did.
+pub fn Channel.push(mut c: Channel, bytes: [u8]) -> Option<str> from {} needs { bscrcpy.ffi.Sound } {
+    if c.is_over { return .None }
+    c.demux.push(bytes)
+    try {
+        c.drain()?
+        .None
+    } catch {
+        bscrcpy.protocol.ProtocolError.StreamDisabled => c.stop("the device cannot capture sound (it needs Android 11, unlocked, or newer)"),
+        bscrcpy.protocol.ProtocolError.DeviceConfig => c.stop("the device could not start its sound encoder; try --audio-codec aac"),
+        bscrcpy.ffi.SoundError.Device { detail } => c.stop("no sound card: $detail"),
+        bscrcpy.protocol.ProtocolError.UnknownCodec { id } => c.stop("unknown sound codec $id"),
+        bscrcpy.ffi.SoundError.Codec { error } => c.stop("sound decoder: $error"),
+        bscrcpy.ffi.SoundError.Resample { code } => c.stop("sound conversion failed: $code"),
+        bscrcpy.ffi.SoundError.WrongVersion { swresample } => c.stop("libswresample $swresample is not supported"),
+        bscrcpy.protocol.ProtocolError.BadPacketSize { size } => c.stop("bad sound packet of $size bytes"),
+        bscrcpy.protocol.ProtocolError.UnexpectedSession => c.stop("bad data on the audio socket"),
+        // Video only.
+        bscrcpy.protocol.ProtocolError.MissingSession => c.stop("bad data on the audio socket"),
+        bscrcpy.protocol.ProtocolError.BadVideoSize { .. } => c.stop("bad data on the audio socket"),
+    }
+}
+
+/// Stores the player. A stream names its codec once, so there is no older one to close.
+priv fn Channel.keep(mut c: Channel, move p: Player) needs { bscrcpy.ffi.Sound } {
+    match move std.mem.replace(mut c.player, .Some(move p)) {
+        .Some(old) => old.close(),
+        .None => {}
+    }
+}
+
+priv fn Channel.stop(mut c: Channel, why: str) -> Option<str> from {} {
+    c.is_over = true
+    .Some(why.clone())
+}
+
+priv fn Channel.drain(mut c: Channel) needs { bscrcpy.ffi.Sound } fails { bscrcpy.protocol.ProtocolError, bscrcpy.ffi.SoundError } {
+    while c.demux.next()? is .Some(ev) {
+        match ev {
+            .AudioReady(codec) => {
+                let player = Player.open(codec, c.buffer_ms)?
+                c.keep(move player)
+            }
+            .Packet(media) => {
+                match move std.mem.replace(mut c.player, .None) {
+                    .Some(p) => {
+                        let fed = try p.feed(media, c.demux.payload())
+                        c.keep(move p)
+                        fed?
+                    }
+                    .None => {}
+                }
+            }
+            .Ready(_) | .Session(_) => {}
+        }
+    }
+}
+
+/// What was played, if anything was.
+pub fn Channel.stats(c: Channel) -> Option<Stats> {
+    if c.player is .Some(p) { .Some(p.stats) } else { .None }
+}
+
+pub fn Channel.close(move c: Channel) needs { bscrcpy.ffi.Sound } {
+    let Channel { demux: _, player, buffer_ms: _, is_over: _ } = move c
+    match move player {
+        .Some(p) => p.close(),
+        .None => {}
+    }
+}

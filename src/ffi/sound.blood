@@ -1,0 +1,255 @@
+/// Sound: FFmpeg decodes, libswresample converts, SDL2 plays. Raw pointers stay in this file.
+namespace bscrcpy.ffi
+
+priv const INIT_AUDIO: u32 = 0x10
+priv const AUDIO_F32: u16 = 0x8120
+/// `AV_SAMPLE_FMT_FLT`: 32-bit float, channels interleaved.
+priv const SAMPLE_FLT: i32 = 3
+priv const SOUND_RATE: i32 = 48_000
+/// Two channels of four bytes.
+priv const FRAME_BYTES: u64 = 8
+/// Frames the sound card takes at a time: 5 ms.
+priv const CARD_FRAMES: u16 = 240
+
+/// `offsetof(AVFrame, sample_rate)` and `ch_layout` in libavutil 61, which `open` insists on.
+priv const FRAME_RATE_AT: u64 = 180
+priv const FRAME_LAYOUT_AT: u64 = 384
+
+/// `AVChannelLayout`.
+@repr(C)
+@derive(Copy, Eq)
+priv struct ChannelLayout {
+    order: i32
+    channels: i32
+    mask: u64
+    opaque: u64
+}
+
+priv const STEREO: ChannelLayout = ChannelLayout { order: 1, channels: 2, mask: 3, opaque: 0 }
+
+/// `SDL_AudioSpec`; a null callback selects the queue interface.
+@repr(C)
+@derive(Copy)
+priv struct AudioSpec {
+    freq: i32
+    format: u16
+    channels: u8
+    silence: u8
+    samples: u16
+    padding: u16
+    size: u32
+    callback: u64
+    userdata: u64
+}
+
+@repr(transparent)
+@derive(Copy)
+pub struct SwrRef { priv raw: u64 }
+
+pub extern service SwrSys {
+    fn version() -> u32 = "swresample_version";
+    fn alloc(mut swr: u64, out_layout: ChannelLayout, out_format: i32, out_rate: i32, in_layout: ChannelLayout, in_format: i32, in_rate: i32, log_offset: i32, log: u64) -> i32 = "swr_alloc_set_opts2";
+    fn init(swr: SwrRef) -> i32 = "swr_init";
+    fn compensate(swr: SwrRef, delta: i32, distance: i32) -> i32 = "swr_set_compensation";
+    fn out_samples(swr: SwrRef, input: i32) -> i32 = "swr_get_out_samples";
+    fn convert(swr: SwrRef, out: u64, out_count: i32, input: u64, in_count: i32) -> i32 = "swr_convert";
+    fn free(mut swr: u64) = "swr_free";
+    fn alloc_bytes(size: std.ffi.CSize) -> u64 = "av_malloc";
+    fn free_bytes(p: u64) = "av_free";
+}
+
+pub extern service SdlAudioSys {
+    fn init(flags: u32) -> i32 = "SDL_InitSubSystem";
+    fn quit(flags: u32) = "SDL_QuitSubSystem";
+    fn open(name: u64, capture: i32, want: AudioSpec, got: u64, allowed: i32) -> u32 = "SDL_OpenAudioDevice";
+    fn close(device: u32) = "SDL_CloseAudioDevice";
+    fn pause(device: u32, on: i32) = "SDL_PauseAudioDevice";
+    fn queue(device: u32, data: u64, len: u32) -> i32 = "SDL_QueueAudio";
+    fn queue_bytes(device: u32, @ptr data: [u8], len: u32) -> i32 = "SDL_QueueAudio";
+    fn queued(device: u32) -> u32 = "SDL_GetQueuedAudioSize";
+}
+
+@derive(Copy)
+priv struct Resampler {
+    swr: SwrRef
+    layout: ChannelLayout
+    format: i32
+    rate: i32
+}
+
+/// A decoder, a resampler made for whatever the decoder produces, and an open sound card.
+pub linear struct Speaker {
+    priv ctx: CtxRef
+    priv packet: PacketRef
+    priv frame: FrameRef
+    priv resampler: Option<Resampler>
+    /// `av_malloc` memory: one pointer-sized slot, then room for `capacity` frames.
+    priv pcm: u64
+    priv capacity: u64
+    /// Frames of the last block in `pcm`.
+    priv filled: u64
+    priv device: u32
+}
+
+@derive(Eq, Show)
+pub enum SoundError {
+    Codec { error: CodecError }
+    WrongVersion { swresample: u32 }
+    Resample { code: i32 }
+    Device { detail: str }
+}
+
+/// Sizes of a decoded block, in frames, before and after resampling.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub input: u64
+    pub output: u64
+}
+
+pub service Sound {
+    /// Opens the FFmpeg decoder of that name and the default sound card, at 48 kHz stereo.
+    fn open(decoder: str) -> Speaker from {} fails { SoundError };
+    fn send(mut s: Speaker, payload: [u8], pts: Option<u64>) fails { SoundError };
+    /// Decodes the next block and holds it until `play` or the next `receive`.
+    fn receive(mut s: Speaker) -> Option<Block> fails { SoundError };
+    /// Frames queued and not yet taken by the sound card.
+    fn queued(s: Speaker) -> u64;
+    /// Queues `silence` frames, then the first `keep` of the current block.
+    fn play(mut s: Speaker, silence: u64, keep: u64) fails { SoundError };
+    /// Stretches (or squeezes) the sound by `delta` frames over the next `distance`.
+    fn stretch(mut s: Speaker, delta: i32, distance: i32);
+    fn close(move s: Speaker);
+}
+
+priv fn sound_failed() -> SoundError from {} needs { SdlSys } {
+    SoundError.Device { detail: SdlSys.error().to_str() ?? "unreadable SDL error" }
+}
+
+priv fn free_swr(s: SwrRef) needs { SwrSys } {
+    let raw = s.raw
+    SwrSys.free(mut raw)
+}
+
+/// Grows the block buffer to hold `frames`.
+priv fn reserve(mut s: Speaker, frames: u64) needs { SwrSys } fails { SoundError } {
+    if frames <= s.capacity { return }
+    let fresh = SwrSys.alloc_bytes(std.ffi.CSize.from_u64(FRAME_BYTES * (frames + 1)))
+    if fresh == 0 { fail SoundError.Codec(CodecError.NoMemory) }
+    SwrSys.free_bytes(s.pcm)
+    s.pcm = fresh
+    s.capacity = frames
+}
+
+/// The resampler for this kind of input, made anew when the input changes.
+priv fn resampler_for(mut s: Speaker, layout: ChannelLayout, format: i32, rate: i32) -> SwrRef needs { SwrSys } fails { SoundError } {
+    if s.resampler is .Some(r) {
+        if r.layout == layout && r.format == format && r.rate == rate { return r.swr }
+        free_swr(r.swr)
+        s.resampler = .None
+    }
+    let raw: u64 = 0
+    let made = SwrSys.alloc(mut raw, STEREO, SAMPLE_FLT, SOUND_RATE, layout, format, rate, 0, 0)
+    if made < 0 { fail SoundError.Resample { code: made } }
+    let swr = SwrRef { raw }
+    errdefer free_swr(swr)
+    let code = SwrSys.init(swr)
+    if code < 0 { fail SoundError.Resample { code } }
+    // Turns resampling on now; doing it at the first correction would restart mid-sound.
+    code = SwrSys.compensate(swr, 0, 0)
+    if code < 0 { fail SoundError.Resample { code } }
+    s.resampler = .Some(Resampler { swr, layout, format, rate })
+    swr
+}
+
+pub layer Sound.Native: Sound needs { AvSys, SwrSys, SdlSys, SdlAudioSys, std.Unsafe } {
+    fn open(decoder: str) -> Speaker fails { SoundError } {
+        check_versions() catch { e => fail SoundError.Codec(e) }
+        let swresample = SwrSys.version() >> 16
+        if swresample != 7 { fail SoundError.WrongVersion { swresample } }
+        provide { std.mem.Arena } {
+            let c_name = std.ffi.CStr.from_str(decoder) catch { std.Malformed { .. } => fail SoundError.Codec(CodecError.Missing { name: decoder.clone() }) }
+            let .Some(codec) = AvSys.find(c_name) else { fail SoundError.Codec(CodecError.Missing { name: decoder.clone() }) }
+            let .Some(ctx) = AvSys.alloc_ctx(codec) else { fail SoundError.Codec(CodecError.NoMemory) }
+            errdefer free_ctx(ctx)
+            // The stream does not say: bare AAC and raw samples cannot be read without these.
+            let _ = AvSys.set_opt(ctx, c"ar", c"48000", 0)
+            let _ = AvSys.set_opt(ctx, c"ch_layout", c"stereo", 0)
+            let code = AvSys.open(ctx, codec, 0)
+            if code < 0 { fail SoundError.Codec(CodecError.Open { name: decoder.clone(), code }) }
+            let .Some(packet) = AvSys.alloc_packet() else { fail SoundError.Codec(CodecError.NoMemory) }
+            errdefer free_packet(packet)
+            let .Some(frame) = AvSys.alloc_frame() else { fail SoundError.Codec(CodecError.NoMemory) }
+            errdefer free_frame(frame)
+
+            // The name shown by the desktop's volume control.
+            let _ = SdlSys.set_hint(c"SDL_APP_NAME", c"bscrcpy")
+            if SdlAudioSys.init(INIT_AUDIO) < 0 { fail sound_failed() }
+            errdefer SdlAudioSys.quit(INIT_AUDIO)
+            let want = AudioSpec {
+                freq: SOUND_RATE, format: AUDIO_F32, channels: 2, silence: 0, samples: CARD_FRAMES,
+                padding: 0, size: 0, callback: 0, userdata: 0,
+            }
+            // No changes allowed: SDL converts when the card wants something else.
+            let device = SdlAudioSys.open(0, 0, want, 0, 0)
+            if device == 0 { fail sound_failed() }
+            SdlAudioSys.pause(device, 0)
+            Speaker { ctx, packet, frame, resampler: .None, pcm: 0, capacity: 0, filled: 0, device }
+        }
+    }
+
+    fn send(mut s: Speaker, payload: [u8], pts: Option<u64>) fails { SoundError } {
+        send_packet(s.ctx, s.packet, [], payload, pts) catch { e => fail SoundError.Codec(e) }
+    }
+
+    fn receive(mut s: Speaker) -> Option<Block> fails { SoundError } {
+        s.filled = 0
+        let code = AvSys.receive(s.ctx, s.frame)
+        if code == EAGAIN || code == AVERROR_EOF { return .None }
+        if code < 0 { fail SoundError.Codec(CodecError.Decode { code }) }
+        let f = std.ffi.Ptr.from_raw<FrameHead>(s.frame.raw).read()
+        let rate = std.ffi.Ptr.from_raw<i32>(s.frame.raw + FRAME_RATE_AT).read()
+        let layout = std.ffi.Ptr.from_raw<ChannelLayout>(s.frame.raw + FRAME_LAYOUT_AT).read()
+        let swr = resampler_for(mut s, layout, f.format, rate)?
+        let most = SwrSys.out_samples(swr, f.nb_samples)
+        if most < 0 { fail SoundError.Resample { code: most } }
+        reserve(mut s, most.to_u64())?
+        // `swr_convert` takes an array of plane addresses; interleaved output has one, kept in
+        // the slot in front of the samples.
+        std.ffi.MutPtr.from_raw<u64>(s.pcm).write(s.pcm + FRAME_BYTES)
+        let made = SwrSys.convert(swr, s.pcm, most, f.extended_data, f.nb_samples)
+        if made < 0 { fail SoundError.Resample { code: made } }
+        s.filled = made.to_u64()
+        .Some(Block { input: f.nb_samples.to_u64(), output: s.filled })
+    }
+
+    fn queued(s: Speaker) -> u64 {
+        SdlAudioSys.queued(s.device).to_u64() / FRAME_BYTES
+    }
+
+    fn play(mut s: Speaker, silence: u64, keep: u64) fails { SoundError } {
+        if silence > 0 {
+            let quiet = std.bytes.Bytes.zeroed(silence * FRAME_BYTES)
+            if SdlAudioSys.queue_bytes(s.device, quiet, quiet.len().to_u32()) < 0 { fail sound_failed() }
+        }
+        let frames = std.num.min(keep, s.filled)
+        if frames > 0 {
+            if SdlAudioSys.queue(s.device, s.pcm + FRAME_BYTES, (frames * FRAME_BYTES).to_u32()) < 0 { fail sound_failed() }
+        }
+    }
+
+    fn stretch(mut s: Speaker, delta: i32, distance: i32) {
+        // A refusal only means the sound goes on uncorrected.
+        if s.resampler is .Some(r) { let _ = SwrSys.compensate(r.swr, delta, distance) }
+    }
+
+    fn close(move s: Speaker) {
+        let Speaker { ctx, packet, frame, resampler, pcm, capacity: _, filled: _, device } = move s
+        SdlAudioSys.close(device)
+        SdlAudioSys.quit(INIT_AUDIO)
+        if resampler is .Some(r) { free_swr(r.swr) }
+        SwrSys.free_bytes(pcm)
+        free_frame(frame)
+        free_packet(packet)
+        free_ctx(ctx)
+    }
+}

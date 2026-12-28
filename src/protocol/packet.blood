@@ -6,6 +6,8 @@ namespace bscrcpy.protocol
 pub enum Event {
     /// The handshake is over; the name is in `Demuxer.device_name`.
     Ready { codec: VideoCodec }
+    /// The first event of an audio stream.
+    AudioReady { codec: AudioCodec }
     Session { session: Session }
     /// An encoded packet; its bytes are `Demuxer.payload` until the next `next` or `push`.
     Packet { media: MediaHeader }
@@ -15,6 +17,7 @@ pub enum Event {
 priv enum Phase {
     DeviceName
     CodecId
+    AudioCodecId
     FirstSession
     Header
     Payload { media: MediaHeader }
@@ -22,6 +25,7 @@ priv enum Phase {
 
 pub struct Demuxer {
     pub device_name: str
+    priv is_audio: bool
     priv buf: std.bytes.Bytes
     /// Bytes of `buf` already consumed; the space comes back on `push`.
     priv pos: u64
@@ -30,13 +34,19 @@ pub struct Demuxer {
     priv payload_to: u64
 }
 
-/// Starts after the dummy byte, which the connection code reads itself.
-pub fn Demuxer.new() -> Demuxer {
+/// For the video socket. Starts after the dummy byte, which the connection code reads itself.
+pub fn Demuxer.new() -> Demuxer { Demuxer.starting_at(Phase.DeviceName) }
+
+/// For the audio socket.
+pub fn Demuxer.audio() -> Demuxer { Demuxer.starting_at(Phase.AudioCodecId) }
+
+priv fn Demuxer.starting_at(phase: Phase) -> Demuxer {
     Demuxer {
         device_name: "",
+        is_audio: phase == Phase.AudioCodecId,
         buf: std.bytes.Bytes.with_capacity(262_144),
         pos: 0,
-        phase: Phase.DeviceName,
+        phase,
         payload_from: 0,
         payload_to: 0,
     }
@@ -94,11 +104,18 @@ pub fn Demuxer.next(mut d: Demuxer) -> Option<Event> fails { ProtocolError } {
                 d.phase = Phase.FirstSession
                 return .Some(Event.Ready(codec))
             }
+            .AudioCodecId => {
+                let .Some(at) = d.take(CODEC_ID_LEN) else { return .None }
+                let codec = parse_audio_codec_id(std.bytes.load_u32_be(d.buf.view_of(), at))?
+                d.phase = Phase.Header
+                return .Some(Event.AudioReady(codec))
+            }
             .FirstSession | .Header => {
                 let first = d.phase == Phase.FirstSession
                 let .Some(at) = d.take(HEADER_LEN) else { return .None }
                 match parse_header(d.buf.view_range(at, at + HEADER_LEN))? {
                     .Session(session) => {
+                        if d.is_audio { fail ProtocolError.UnexpectedSession }
                         d.phase = Phase.Header
                         return .Some(Event.Session(session))
                     }

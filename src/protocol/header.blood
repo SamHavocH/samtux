@@ -1,4 +1,4 @@
-/// Handshake and per-packet headers of the scrcpy 5.1 video socket. Pure: no `needs` anywhere.
+/// Handshake and per-packet headers of the scrcpy 5.1 video and audio sockets. Pure: no `needs` anywhere.
 ///
 /// Wire order on the video socket (forward tunnel):
 ///   1. dummy byte `0x00`, sent as soon as the device accepts the connection
@@ -6,6 +6,8 @@
 ///   3. codec id, `u32` big-endian
 ///   4. a session packet with the video size, then media packets; a new session packet
 ///      arrives whenever the capture restarts (rotation, for one)
+///
+/// The audio socket carries only a codec id and media packets.
 namespace bscrcpy.protocol
 
 /// The scrcpy release whose private protocol this client speaks. The server refuses any other.
@@ -21,16 +23,18 @@ priv const FLAG_CONFIG: u64 = 0x4000_0000_0000_0000
 priv const FLAG_KEY: u64 = 0x2000_0000_0000_0000
 priv const PTS_MASK: u64 = 0x1fff_ffff_ffff_ffff
 
-/// Why a byte stream is not a valid scrcpy video stream.
+/// Why a byte stream is not a valid scrcpy stream.
 @derive(Copy, Eq, Show)
 pub enum ProtocolError {
     /// The device could not start the encoder.
     DeviceConfig
-    /// The device turned the video stream off.
+    /// The device turned the stream off; for audio, it could not capture any.
     StreamDisabled
     UnknownCodec { id: u32 }
     /// A media packet came before the first session packet.
     MissingSession
+    /// A session packet, which describes video, came on the audio socket.
+    UnexpectedSession
     BadVideoSize { width: u32, height: u32 }
     BadPacketSize { size: u32 }
 }
@@ -51,6 +55,25 @@ pub fn VideoCodec.name(c: VideoCodec) -> str {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum AudioCodec {
+    Opus
+    Aac
+    Flac
+    /// 16-bit little-endian samples, not compressed.
+    Raw
+}
+
+/// The name the server expects in `audio_codec=`.
+pub fn AudioCodec.name(c: AudioCodec) -> str {
+    match c {
+        .Opus => "opus",
+        .Aac => "aac",
+        .Flac => "flac",
+        .Raw => "raw",
+    }
+}
+
 /// H.26x decoders need the parameter sets (config packet) in front of the next frame.
 pub fn VideoCodec.merges_config(c: VideoCodec) -> bool {
     c != VideoCodec.Av1
@@ -64,6 +87,19 @@ pub fn parse_codec_id(id: u32) -> VideoCodec fails { ProtocolError } {
         0x6832_3634 => .H264,
         0x6832_3635 => .H265,
         0x0061_7631 => .Av1,
+        _ => fail ProtocolError.UnknownCodec { id },
+    }
+}
+
+/// Reads the 4-byte codec id of the audio socket.
+pub fn parse_audio_codec_id(id: u32) -> AudioCodec fails { ProtocolError } {
+    match id {
+        0 => fail ProtocolError.StreamDisabled,
+        1 => fail ProtocolError.DeviceConfig,
+        0x6f70_7573 => .Opus,
+        0x0061_6163 => .Aac,
+        0x666c_6163 => .Flac,
+        0x0072_6177 => .Raw,
         _ => fail ProtocolError.UnknownCodec { id },
     }
 }

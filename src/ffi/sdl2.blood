@@ -245,4 +245,4 @@ pub layer Screen.Sdl: Screen needs { SdlSys, std.Unsafe } {
 }
 
 /// Everything native. The language makes `main` name `std.Unsafe` itself, beside this bundle.
-pub bundle Native = { AvSys, SdlSys, Codec.Ffmpeg, Screen.Sdl }
+pub bundle Native = { AvSys, SdlSys, Codec.Ffmpeg, Screen.Sdl, SwrSys, SdlAudioSys, Sound.Native }

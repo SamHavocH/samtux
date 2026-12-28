@@ -4,6 +4,7 @@
 Usage: tests/e2e/run.py [software|nvdec|vaapi ...]   (default: software)
 Needs ffmpeg with libx264/libx265 and a C compiler.
 """
+import math
 import os
 import pathlib
 import re
@@ -23,7 +24,7 @@ def run(*args, **env):
         (WORK / name).unlink(missing_ok=True)
     return subprocess.run(
         [ROOT / "build/bscrcpy", "--adb", HERE / "fake_adb.py", "--port", PORT, *args], cwd=ROOT,
-        env={**os.environ, "SDL_VIDEODRIVER": "dummy", "FAKE_ADB_DIR": str(WORK), **env},
+        env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy", "FAKE_ADB_DIR": str(WORK), **env},
         capture_output=True, text=True, timeout=60)
 
 
@@ -51,6 +52,25 @@ def control_messages(raw):
         out.append(raw[:size])
         raw = raw[size:]
     return out
+
+
+def level(samples, hertz):
+    """Amplitude of one tone in a list of samples (Goertzel's sum, done directly)."""
+    w = 2 * math.pi * hertz / 48000
+    re_, im = (sum(s * f(w * i) for i, s in enumerate(samples)) for f in (math.cos, math.sin))
+    return 2 * math.hypot(re_, im) / len(samples)
+
+
+def heard(**env):
+    """Runs a mirror whose sound card is a file; answers the run and the two channels."""
+    pcm = WORK / "sound.raw"
+    pcm.unlink(missing_ok=True)
+    args = env.pop("args", [])
+    r = run("--decoder", "software", *args, SDL_AUDIODRIVER="disk", SDL_AUDIO_DISK_OUTPUT_FILE=str(pcm),
+            SDL_DISKAUDIOFILE=str(pcm), FAKE_FRAMES="120", **env)
+    raw = pcm.read_bytes() if pcm.exists() else b""
+    flat = struct.unpack(f"<{len(raw) // 4}f", raw[:len(raw) // 4 * 4])
+    return r, flat[0::2], flat[1::2]
 
 
 def main():
@@ -81,6 +101,28 @@ def main():
     check("a cut stream is reported", "in the middle of a packet" in r.stderr, r)
     r = run("--decoder", "software", FAKE_DELAY="2")
     check("a slow phone is waited for", "60 decoded" in r.stderr, r)
+
+    for codec in ("opus", "aac", "flac", "raw"):
+        r, left, right = heard(args=["--audio-codec", codec])
+        # Whole periods of both tones, short enough to forgive the correction of the card's clock.
+        parts = [(left[i:i + 1200], right[i:i + 1200]) for i in range(48000, 144000, 2400)]
+        levels = [[level(c, hz) for c in part for hz in (440, 1000)] for part in parts if len(part[1]) == 1200]
+        got = [round(f(x[i] for x in levels), 3) for i, f in enumerate((min, max, max, min))] if len(levels) == 40 else []
+        said = re.search(r"([\d.]+) s of sound, (\d+) ms dropped, (\d+) gaps", r.stderr)
+        check(f"sound {codec}: each tone in its channel, unbroken {got}",
+              r.returncode == 0 and got and abs(got[0] - 0.5) < 0.03 and got[1] < 0.03 and got[2] < 0.03
+              and abs(got[3] - 0.5) < 0.03 and said and float(said[1]) > 2 and said[2] == said[3] == "0", r)
+    r, _, _ = heard(FAKE_SOUND_GAP="1")
+    check("a pause in the sound is survived", "1 gaps" in r.stderr and " 0 ms dropped" in r.stderr, r)
+    r = run("--decoder", "software", FAKE_NO_SOUND="1")
+    check("a phone without sound still mirrors", "no sound: the device cannot capture" in r.stderr
+          and "60 decoded" in r.stderr and r.returncode == 0, r)
+    r = run("--decoder", "software", SDL_AUDIODRIVER="nonsense")
+    check("a computer without sound still mirrors", "no sound card" in r.stderr
+          and "60 decoded" in r.stderr and r.returncode == 0, r)
+    r = run("--decoder", "software", "--no-audio")
+    check("--no-audio", "sound" not in r.stderr and "audio=false" in (WORK / "calls.txt").read_text()
+          and "60 decoded" in r.stderr, r)
 
     so = WORK / "inject.so"
     subprocess.run(["cc", "-shared", "-fPIC", "-o", so, HERE / "inject.c", "-lSDL2", "-lpthread"], check=True)

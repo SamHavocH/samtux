@@ -1,0 +1,71 @@
+/// Keeps the sound close to the device's without running dry. Pure: no `needs` anywhere.
+///
+/// Phone and computer play at slightly different speeds, so a queue fed by one and emptied by the
+/// other slowly fills up or drains. Like the official client, this measures the average queue
+/// level and stretches or squeezes the sound by at most 2 % to steer it back to a target.
+/// All amounts are frames: one sample for each channel.
+namespace bscrcpy.audio
+
+/// The server always captures at this rate, and everything is played at it.
+pub const RATE: u64 = 48_000
+
+/// Queue levels are averaged over about this many blocks, since both ends work in bursts.
+priv const SMOOTHING: f64 = 128.0
+/// A correction is spread over this many frames, though a new one is computed every second.
+pub const SPREAD: i32 = 192_000
+
+/// What to do with one decoded block.
+@derive(Copy, Eq, Show)
+pub struct Plan {
+    /// Silence to queue in front of the block.
+    pub silence: u64
+    /// How much of the block to queue; the rest is dropped to keep the delay bounded.
+    pub keep: u64
+    /// Frames to add (or remove) over the next `SPREAD`, when that changes.
+    pub correction: Option<i32>
+}
+
+pub struct Regulator {
+    priv target: u64
+    priv average: f64
+    priv blocks: f64
+    priv since_check: u64
+    priv correcting: bool
+}
+
+/// `target` is the delay to aim for, which has to cover the jitter of both ends.
+pub fn Regulator.new(target: u64) -> Regulator {
+    Regulator { target, average: 0.0, blocks: 0.0, since_check: 0, correcting: false }
+}
+
+/// Decides about a block of `input` frames that became `output` after the running correction,
+/// with `queued` frames still waiting to be played.
+pub fn Regulator.plan(mut r: Regulator, queued: u64, input: u64, output: u64) -> Plan {
+    if queued == 0 {
+        // The start, or it ran dry and the gap was already heard: go straight to the target.
+        r.average = r.target.to_f64()
+        r.blocks = 1.0
+        r.since_check = 0
+        r.correcting = false
+        return Plan { silence: r.target.saturating_sub(output), keep: output, correction: .Some(0) }
+    }
+    let ceiling = r.target * 11 / 10 + RATE * 60 / 1000
+    let keep = std.num.min(output, ceiling.saturating_sub(queued))
+    let level = queued + keep
+    // What this side added or dropped moves the level at once; only the rest is smoothed.
+    r.average = (r.average + keep.to_f64() - input.to_f64()).max(0.0)
+    r.blocks = (r.blocks + 1.0).min(SMOOTHING)
+    r.average += (level.to_f64() - r.average) / r.blocks
+
+    r.since_check += input
+    if r.since_check < RATE { return Plan { silence: 0, keep, correction: .None } }
+    r.since_check = 0
+    let off = r.target.to_f64() - r.average
+    // Start at 4 ms off and stop at 1 ms; smaller errors are noise.
+    let threshold = if r.correcting { 48.0 } else { 192.0 }
+    let limit = SPREAD.to_f64() / 50.0
+    // Do not speed up while the queue is momentarily short: that would empty it.
+    let wanted = if off.abs() < threshold || (off < 0.0 && level < r.target) { 0.0 } else { off.clamp(-limit, limit) }
+    r.correcting = wanted != 0.0
+    Plan { silence: 0, keep, correction: .Some(wanted.to_i32()) }
+}

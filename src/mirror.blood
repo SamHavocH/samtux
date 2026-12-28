@@ -3,6 +3,7 @@ namespace bscrcpy
 
 priv const VIDEO_TOKEN: u64 = 1
 priv const CONTROL_TOKEN: u64 = 2
+priv const AUDIO_TOKEN: u64 = 3
 /// Longest wait for the device before window events are looked at again.
 priv const TICK_NS: u64 = 4_000_000
 priv const CUT_SHORT: str = "connection lost in the middle of a packet"
@@ -13,6 +14,8 @@ pub struct MirrorOptions {
     pub screen_off: bool = false
     /// Save the first picture (binary PPM) and stop. Empty means mirror normally.
     pub screenshot: str = ""
+    /// How far the sound is kept behind, to ride out jitter.
+    pub audio_buffer_ms: u64 = 50
 }
 
 /// Why mirroring ended early.
@@ -80,6 +83,7 @@ pub fn probe(video: std.os.Fd, limit: u64) needs { std.sys.Net, std.sys.Stdio } 
             while next_event(mut demux)? is .Some(ev) {
                 match ev {
                     .Ready(codec) => std.sys.Stdio.write_out("device: ${demux.device_name}\ncodec: ${codec.name()}\n")?,
+                    .AudioReady(_) => {}
                     .Session(s) => std.sys.Stdio.write_out("video: ${s.width}x${s.height}\n")?,
                     .Packet(m) => {
                         stats.add(m)
@@ -216,7 +220,7 @@ priv fn handshake(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bsc
             match ev {
                 .Ready(c) => codec = c,
                 .Session(s) => return (codec, s),
-                .Packet(_) => {}
+                .Packet(_) | .AudioReady(_) => {}
             }
         }
         chunk.clear()
@@ -228,9 +232,9 @@ priv fn handshake(video: std.os.Fd, mut demux: bscrcpy.protocol.Demuxer) -> (bsc
 }
 
 /// Mirrors until the window closes or the device goes away.
-pub fn mirror(video: std.os.Fd, control: Option<std.os.Fd>, o: MirrorOptions) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { MirrorError } {
+pub fn mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, o: MirrorOptions) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { MirrorError } {
     try {
-        run_mirror(video, control, o)?
+        run_mirror(video, audio, control, o)?
     } catch {
         std.sys.IoError { kind, path } => fail MirrorError.Io(std.sys.IoError { kind, path }),
         bscrcpy.ffi.ScreenError { what, detail } => fail MirrorError.Screen(bscrcpy.ffi.ScreenError { what, detail }),
@@ -259,7 +263,7 @@ priv fn save_ppm(path: str, shot: bscrcpy.ffi.Shot) needs { std.sys.Fs } fails {
     std.sys.Fs.write(path, out.into_vec())?
 }
 
-priv fn run_mirror(video: std.os.Fd, control: Option<std.os.Fd>, o: MirrorOptions) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen } fails { std.sys.IoError, bscrcpy.ffi.ScreenError, MirrorError } {
+priv fn run_mirror(video: std.os.Fd, audio: Option<std.os.Fd>, control: Option<std.os.Fd>, o: MirrorOptions) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, bscrcpy.ffi.Codec, bscrcpy.ffi.Screen, bscrcpy.ffi.Sound } fails { std.sys.IoError, bscrcpy.ffi.ScreenError, MirrorError } {
     let demux = bscrcpy.protocol.Demuxer.new()
     let (codec, session) = handshake(video, mut demux)?
     let m = Mirror.open(demux.device_name, codec, session, o.backend)?
@@ -270,12 +274,17 @@ priv fn run_mirror(video: std.os.Fd, control: Option<std.os.Fd>, o: MirrorOption
         send(control, bscrcpy.protocol.ControlMsg.SetDisplayPower(false))?
     }
 
+    let sound = bscrcpy.audio.Channel.new(o.audio_buffer_ms)
+    defer sound.close()
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
     let readable = std.sys.Interest.of(.Readable)
     std.sys.Poll.register_fd(mut poller, video.borrow(), std.sys.Token { raw: VIDEO_TOKEN }, readable)?
     if control is .Some(fd) {
         std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: CONTROL_TOKEN }, readable)?
+    }
+    if audio is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: AUDIO_TOKEN }, readable)?
     }
     let ready: Vec<std.sys.PollEvent> = []
     let chunk = std.bytes.Bytes.new()
@@ -304,6 +313,13 @@ priv fn run_mirror(video: std.os.Fd, control: Option<std.os.Fd>, o: MirrorOption
             if e.token.raw == VIDEO_TOKEN {
                 if std.sys.Net.recv_upto(video, mut chunk, READ_MAX)? == 0 { live = false }
                 demux.push(chunk)
+            } else if e.token.raw == AUDIO_TOKEN {
+                if audio is .Some(fd) {
+                    if std.sys.Net.recv_upto(fd, mut chunk, READ_MAX)? == 0 {
+                        std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+                    }
+                    if sound.push(chunk) is .Some(why) { std.sys.Stdio.eprintln("bscrcpy: no sound: $why") }
+                }
             } else if control is .Some(fd) && listening {
                 let got = std.sys.Net.recv_upto(fd, mut chunk, READ_MAX)?
                 inbox.push_bytes(chunk)
@@ -316,4 +332,5 @@ priv fn run_mirror(video: std.os.Fd, control: Option<std.os.Fd>, o: MirrorOption
     }
     if !live { std.sys.Stdio.eprintln(if demux.is_mid_message() { CUT_SHORT } else { "device disconnected" }) }
     std.sys.Stdio.eprintln("${m.stats.text()}, ${m.stats.pictures} decoded")
+    if sound.stats() is .Some(s) { std.sys.Stdio.eprintln(s.text()) }
 }

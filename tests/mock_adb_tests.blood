@@ -37,7 +37,12 @@ test "prepare pushes, then forwards" {
 test "server arguments" {
     let args = std.text.join(bscrcpy.adb.server_args("S", 0x12, bscrcpy.adb.ServerOptions { max_size: 1280, stay_awake: true, control: false }), " ")
     assert args.starts_with("-s S shell CLASSPATH=/data/local/tmp/bscrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.1 scid=00000012 ")
-    assert args.contains(" tunnel_forward=true audio=false video_codec=h264 max_size=1280")
+    assert args.contains(" tunnel_forward=true video_codec=h264 audio=false max_size=1280")
     assert args.contains("control=false") && args.contains("stay_awake=true")
     assert !args.contains("max_fps")
+    let loud = std.text.join(bscrcpy.adb.server_args("S", 1, bscrcpy.adb.ServerOptions {
+        audio: .Some(bscrcpy.adb.AudioOptions { codec: .Aac, bit_rate: 64_000, dup: true }),
+    }), " ")
+    assert loud.contains(" audio_codec=aac audio_bit_rate=64000 audio_source=playback audio_dup=true")
+    assert !loud.contains("audio=false")
 }

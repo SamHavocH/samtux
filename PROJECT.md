@@ -6,7 +6,7 @@
 > **Estratégia:** cliente nativo em Blood falando com o `scrcpy-server` **5.1** oficial via ADB.
 
 O servidor (captura e codificação no Android) é o binário oficial. O projeto implementa o lado
-Linux: orquestração do ADB, demuxer, decodificação via FFmpeg, janela SDL2, teclado, mouse e
+Linux: orquestração do ADB, demuxer, decodificação via FFmpeg, janela SDL2, som, teclado, mouse e
 clipboard.
 
 ## Arquitetura
@@ -24,6 +24,9 @@ clipboard.
                                             src/ffi/sdl2 ───────┘
 ```
 
+O som segue o mesmo caminho por um segundo socket: `src/protocol/` → `src/audio/` →
+`src/ffi/sound` (FFmpeg, libswresample e a fila de áudio do SDL2).
+
 `src/mirror.blood` é o loop: uma única thread alterna entre os sockets (`std.sys.Poll`, no máximo
 4 ms de espera) e a janela.
 
@@ -34,11 +37,13 @@ clipboard.
 | `src/mirror.blood` | loop de espelhamento e modo `--probe` |
 | `src/adb/` | serviço `Adb`, escolha do dispositivo, ciclo de vida da sessão |
 | `src/protocol/` | cabeçalhos, demuxer incremental, mensagens de controle |
-| `src/ffi/` | FFmpeg e SDL2; único lugar que usa `std.Unsafe` |
+| `src/audio/` | canal de som, player e regulador de latência (o regulador é puro) |
+| `src/ffi/` | FFmpeg, libswresample e SDL2; único lugar que usa `std.Unsafe` |
 | `src/decoder/` | escolha do decoder e junção do config packet |
 | `src/ui/` | geometria, decodificação de `SDL_Event`, atalhos |
 | `tests/*_tests.blood` | testes unitários e de propriedade |
 | `tests/e2e/` | celular falso + runner de ponta a ponta |
+| `packaging/arch/` | `PKGBUILD` |
 
 ## Protocolo (scrcpy 5.1)
 
@@ -48,13 +53,18 @@ atualizar `assets/scrcpy-server`, atualize `SERVER_VERSION` e reconfira `app/src
 
 1. O cliente abre o socket de vídeo; o servidor manda **1 byte** `0x00`. `adb forward` aceita a
    conexão mesmo sem ninguém ouvindo, então só esse byte prova que o servidor subiu.
-2. O cliente abre o socket de **controle**. Só depois de todos os sockets o servidor continua.
+2. O cliente abre os sockets de **áudio** e de **controle**, nessa ordem e só se foram pedidos. Só
+   depois de todos os sockets o servidor continua.
 3. Socket de vídeo: **nome** (64 bytes, preenchido com `\0`) e **codec id** (`u32` BE).
 4. Cabeçalhos de 12 bytes, em loop:
    * **Sessão** (bit 63 = 1): largura e altura `u32` BE nos bytes 4 e 8. Chega no início e **a cada
      rotação**. Não tem payload.
    * **Mídia** (bit 63 = 0): bit 62 = config, bit 61 = keyframe, bits 0..60 = PTS em µs; depois
      `u32` BE com o tamanho e o payload.
+
+Socket de áudio: só o **codec id** (`u32` BE; 0 = o aparelho não consegue capturar, 1 = erro no
+encoder) e cabeçalhos de mídia. Sempre 48 kHz estéreo. O config packet é ignorado, como no cliente
+oficial.
 
 Controle: `INJECT_KEYCODE` 0, `INJECT_TEXT` 1, `INJECT_TOUCH_EVENT` 2, `INJECT_SCROLL_EVENT` 3,
 `BACK_OR_SCREEN_ON` 4, `SET_CLIPBOARD` 9, `SET_DISPLAY_POWER` 10. O dispositivo responde no mesmo
@@ -63,14 +73,24 @@ socket (clipboard, confirmação).
 > A v2.x, descrita na primeira versão desta spec, usava bit 63 = config, bit 62 = keyframe e
 > mandava a resolução uma única vez, junto do codec id. É incompatível com o servidor atual.
 
+## Som
+
+- Os relógios do celular e do PC divergem. `src/audio/regulator.blood` mede o nível médio da fila e
+  estica ou encolhe o som em até 2 % (`swr_set_compensation`) para manter o atraso em
+  `--audio-buffer`: 50 ms, ou 120 ms em FLAC, cujos blocos têm 85 ms.
+- Falha de som nunca derruba o vídeo. O socket continua sendo lido e descartado, porque o servidor
+  encerra a sessão inteira se um socket ficar cheio.
+- `--probe`, `--screenshot` e `--no-audio` não capturam som. Nos outros casos o celular fica mudo
+  enquanto espelha, a não ser com `--audio-dup` (Android 13+).
+
 ## Regras
 
 1. `std.Unsafe` só é **usado** em `src/ffi/`. O `main` precisa citá-lo num `provide`, porque a
    linguagem não deixa outro lugar concedê-lo, mas não faz nada com ele.
 2. `src/protocol/` e `src/ui/` são puros: nenhuma função com `needs`.
 3. Sockets, processo `adb`, decoder e janela são `linear` e fechados com `defer`/`errdefer`.
-4. O layout de `AVPacket`, `AVFrame` e `AVCodecContext` foi conferido com libavcodec **63** e
-   libavutil **61**. `Codec.open` recusa outra versão maior; ao migrar, reconfira os `offsetof`.
+4. O layout de `AVPacket`, `AVFrame` e `AVCodecContext` foi conferido com libavcodec **63**,
+   libavutil **61** e libswresample **7**. `Codec.open` e `Sound.open` recusam outra versão maior; ao migrar, reconfira os `offsetof`.
 5. Decodificação por GPU usa o decoder nativo + `hw_device_ctx`. Não use os `*_cuvid`: seguram
    frames e quebram quando a tela gira.
 
@@ -81,7 +101,7 @@ socket (clipboard, confirmação).
 - [x] **Fase 3:** janela SDL2, textura YUV/NV12, rotação
 - [x] **Fase 4:** teclado, toque, scroll, clipboard nos dois sentidos
 - [ ] **Validar com um aparelho físico** (até aqui, só com o celular falso de `tests/e2e/`)
-- [ ] **Fase 5:** `--stay-awake` e `--turn-screen-off` prontos; faltam áudio e `PKGBUILD`
+- [x] **Fase 5:** áudio (Opus, AAC, FLAC, PCM), `--stay-awake`, `--turn-screen-off`, `PKGBUILD`
 
 ## Desenvolvimento
 
@@ -92,6 +112,12 @@ export PATH="$HOME/.blood/bin:$PATH"      # fish: fish_add_path ~/.blood/bin
 blood check && blood test && blood lint
 mkdir -p build && blood build -o build/bscrcpy
 tests/e2e/run.py software nvdec           # sem celular e sem abrir janela
+```
+
+Pacote do Arch, feito a partir do **último commit** (baixa o toolchain do Blood, 140 MB):
+
+```bash
+cd packaging/arch && makepkg -si
 ```
 
 `assets/scrcpy-server` é o `scrcpy-server-v5.1` oficial (Apache-2.0), SHA-256

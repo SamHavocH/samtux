@@ -19,6 +19,16 @@ pub struct Args {
     codec: str
     @cli.Command(help: "Decoder: auto, software, nvdec or vaapi", default: "auto")
     decoder: str
+    @cli.Command(help: "Leave the sound on the device")
+    no_audio: bool
+    @cli.Command(help: "Audio codec: opus, aac, flac or raw", default: "opus")
+    audio_codec: str
+    @cli.Command(help: "Audio bit rate in bits per second (0: server default)", default: "0")
+    audio_bit_rate: u64
+    @cli.Command(help: "Audio delay in milliseconds, 10 to 1000; raise it if the sound breaks up (0: 50, or 120 for flac)", default: "0")
+    audio_buffer: u64
+    @cli.Command(help: "Keep playing on the device too (Android 13 or newer)")
+    audio_dup: bool
     @cli.Command(help: "View only; send no input")
     no_control: bool
     @cli.Command(help: "Turn the device screen off while mirroring")
@@ -96,6 +106,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
         "vaapi" => .Vaapi,
         _ => return complain("unknown decoder ${args.decoder}; use auto, software, nvdec or vaapi"),
     }
+    let audio_codec: bscrcpy.protocol.AudioCodec = match args.audio_codec {
+        "opus" => .Opus,
+        "aac" => .Aac,
+        "flac" => .Flac,
+        "raw" => .Raw,
+        _ => return complain("unknown audio codec ${args.audio_codec}; use opus, aac, flac or raw"),
+    }
+    if args.audio_buffer != 0 && (args.audio_buffer < 10 || args.audio_buffer > 1000) { return complain("--audio-buffer must be from 10 to 1000") }
+    let audio_buffer_ms = if args.audio_buffer != 0 { args.audio_buffer } else { bscrcpy.audio.default_buffer_ms(audio_codec) }
+    // Neither the metadata nor a single picture needs sound, and capturing it mutes the device.
+    let audio: Option<bscrcpy.adb.AudioOptions> = if args.no_audio || args.probe || !args.screenshot.is_empty() {
+        .None
+    } else {
+        .Some(bscrcpy.adb.AudioOptions { codec: audio_codec, bit_rate: args.audio_bit_rate, dup: args.audio_dup })
+    }
     if args.turn_screen_off && (args.no_control || args.probe) {
         return complain("--turn-screen-off needs the control channel")
     }
@@ -107,7 +132,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
     let scid = std.bytes.load_u32_le(random, 0) & 0x7fff_ffff
     let options = bscrcpy.adb.ServerOptions {
         codec, max_size: args.max_size, max_fps: args.max_fps, bit_rate: args.bit_rate,
-        control: !args.no_control && !args.probe, stay_awake: args.stay_awake,
+        control: !args.no_control && !args.probe, stay_awake: args.stay_awake, audio,
     }
     provide { bscrcpy.adb.Adb.Live(args.adb.clone()) } {
         let serial = bscrcpy.adb.prepare(args.serial, server, args.port, scid) catch { e => return complain(describe(e)) }
@@ -124,8 +149,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
                         // Only granted here; every use of it is in `src/ffi/`.
                         provide { std.Unsafe } {
                             provide { bscrcpy.ffi.Native } {
-                                mirror(session.video, session.control, MirrorOptions {
+                                mirror(session.video, session.audio, session.control, MirrorOptions {
                                     backend, screen_off: args.turn_screen_off, screenshot: args.screenshot.clone(),
+                                    audio_buffer_ms,
                                 })?
                             }
                         }

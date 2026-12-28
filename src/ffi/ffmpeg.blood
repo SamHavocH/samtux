@@ -185,10 +185,7 @@ pub service Codec {
 
 pub layer Codec.Ffmpeg: Codec needs { AvSys, std.Unsafe } {
     fn open(name: str, accel: Accel) -> Decoder fails { CodecError } {
-        let avcodec = AvSys.avcodec_version() >> 16
-        let avutil = AvSys.avutil_version() >> 16
-        if avcodec != 63 || avutil != 61 { fail CodecError.WrongVersion { avcodec, avutil } }
-        AvSys.log_level(16)
+        check_versions()?
         provide { std.mem.Arena } {
             let c_name = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail CodecError.Missing { name: name.clone() } }
             let .Some(codec) = AvSys.find(c_name) else { fail CodecError.Missing { name: name.clone() } }
@@ -225,18 +222,7 @@ pub layer Codec.Ffmpeg: Codec needs { AvSys, std.Unsafe } {
 
     fn send(mut d: Decoder, head: [u8], body: [u8], pts: Option<u64>) fails { CodecError } {
         d.current = .None
-        let size = head.len() + body.len()
-        if AvSys.new_packet(d.packet, size.to_i32()) < 0 { fail CodecError.NoMemory }
-        let at: std.ffi.MutPtr<PacketHead> = std.ffi.MutPtr.from_raw<PacketHead>(d.packet.raw)
-        let p = at.read()
-        // `av_new_packet` just allocated `size` bytes (plus padding) at `data`.
-        let _ = AvSys.copy(p.data, head, std.ffi.CSize.from_u64(head.len()))
-        let _ = AvSys.copy(p.data + head.len(), body, std.ffi.CSize.from_u64(body.len()))
-        let stamp: i64 = if pts is .Some(us) { us.to_i64() } else { NO_PTS }
-        at.write(PacketHead { pts: stamp, dts: stamp, ..p })
-        let code = AvSys.send(d.ctx, d.packet)
-        AvSys.unref_packet(d.packet)
-        if code < 0 { fail CodecError.Decode { code } }
+        send_packet(d.ctx, d.packet, head, body, pts)?
     }
 
     fn receive(mut d: Decoder) -> Option<Picture> fails { CodecError } {
@@ -279,6 +265,30 @@ pub layer Codec.Ffmpeg: Codec needs { AvSys, std.Unsafe } {
         free_packet(packet)
         free_ctx(ctx)
     }
+}
+
+/// Copies `head` and `body` into one packet and queues it.
+priv fn send_packet(ctx: CtxRef, packet: PacketRef, head: [u8], body: [u8], pts: Option<u64>) needs { AvSys, std.Unsafe } fails { CodecError } {
+    let size = head.len() + body.len()
+    if AvSys.new_packet(packet, size.to_i32()) < 0 { fail CodecError.NoMemory }
+    let at: std.ffi.MutPtr<PacketHead> = std.ffi.MutPtr.from_raw<PacketHead>(packet.raw)
+    let p = at.read()
+    // `av_new_packet` just allocated `size` bytes (plus padding) at `data`.
+    let _ = AvSys.copy(p.data, head, std.ffi.CSize.from_u64(head.len()))
+    let _ = AvSys.copy(p.data + head.len(), body, std.ffi.CSize.from_u64(body.len()))
+    let stamp: i64 = if pts is .Some(us) { us.to_i64() } else { NO_PTS }
+    at.write(PacketHead { pts: stamp, dts: stamp, ..p })
+    let code = AvSys.send(ctx, packet)
+    AvSys.unref_packet(packet)
+    if code < 0 { fail CodecError.Decode { code } }
+}
+
+/// Refuses libraries whose struct layouts this file was not written for.
+priv fn check_versions() needs { AvSys } fails { CodecError } {
+    let avcodec = AvSys.avcodec_version() >> 16
+    let avutil = AvSys.avutil_version() >> 16
+    if avcodec != 63 || avutil != 61 { fail CodecError.WrongVersion { avcodec, avutil } }
+    AvSys.log_level(16)
 }
 
 priv fn free_ctx(c: CtxRef) needs { AvSys } {

@@ -1,0 +1,78 @@
+/// The latency regulator against a simulated phone and sound card.
+namespace bscrcpy.audio_tests
+
+priv const TARGET: u64 = 2_400
+
+@derive(Copy)
+priv struct Outcome {
+    /// Times the sound card found the queue short, after the first second.
+    gaps: u64
+    /// Extremes of the queue level over the last ten seconds.
+    low: u64
+    high: u64
+    dropped: u64
+}
+
+/// Two minutes of 20 ms blocks into a card that takes 10 ms at a time. The phone's clock is off by
+/// `ppm`, and every block arrives up to `jitter` microseconds late.
+priv fn simulate(ppm: i64, jitter: u64) -> Outcome {
+    let r = bscrcpy.audio.Regulator.new(TARGET)
+    let o = Outcome { gaps: 0, low: 1_000_000, high: 0, dropped: 0 }
+    let queued: u64 = 0
+    let correction: i64 = 0
+    // Fraction of a frame that the resampler still owes.
+    let owed: i64 = 0
+    let period = (20_000_000_000 / (1_000_000 + ppm)).to_u64()
+    let next_block: u64 = 0
+    let blocks: u64 = 0
+    let next_pull: u64 = 5_000
+    while next_pull < 120_000_000 {
+        let arrival = next_block + blocks * 7_919 % (jitter + 1)
+        if arrival <= next_pull {
+            owed += 960 * correction
+            let extra = owed / bscrcpy.audio.SPREAD.to_i64()
+            owed -= extra * bscrcpy.audio.SPREAD.to_i64()
+            let output = (960 + extra).to_u64()
+            let p = r.plan(queued, 960, output)
+            queued += p.silence + p.keep
+            o.dropped += output - p.keep
+            if p.correction is .Some(c) { correction = c.to_i64() }
+            next_block += period
+            blocks += 1
+            continue
+        }
+        if next_pull > 1_000_000 && queued < 480 { o.gaps += 1 }
+        queued = queued.saturating_sub(480)
+        if next_pull > 110_000_000 {
+            o.low = std.num.min(o.low, queued)
+            o.high = std.num.max(o.high, queued)
+        }
+        next_pull += 10_000
+    }
+    o
+}
+
+test "the first block is padded up to the target" {
+    let r = bscrcpy.audio.Regulator.new(TARGET)
+    let p = r.plan(0, 960, 960)
+    assert p.silence == 1_440 && p.keep == 960
+}
+
+test "a flood is cut at the ceiling" {
+    let r = bscrcpy.audio.Regulator.new(TARGET)
+    let queued: u64 = 0
+    for _ in 0..50 {
+        let p = r.plan(queued, 960, 960)
+        queued += p.silence + p.keep
+    }
+    assert queued == 2_640 + 2_880
+}
+
+test "clocks that disagree neither run dry nor pile up" {
+    for ppm in [-500i64, -100, 0, 100, 500] {
+        let o = simulate(ppm, 8_000)
+        assert o.gaps == 0
+        assert o.dropped == 0
+        assert o.low > 480 && o.high < 3_600
+    }
+}

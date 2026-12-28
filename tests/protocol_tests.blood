@@ -210,3 +210,39 @@ test "device messages" {
     assert bscrcpy.protocol.parse_device_msg(b"\x01\x00\x00\x00\x00\x00\x00\x00\x07")? is .Some((.AckClipboard(q), n)) && q == 7 && n == 9
     assert (try bscrcpy.protocol.parse_device_msg(b"\x09")) is .Err(.UnknownType { .. })
 }
+
+test "audio stream: codec id, config, packets, one byte at a time" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_be(0x6f70_7573)
+    raw.push_u64_be(0x4000_0000_0000_0000)
+    raw.push_u32_be(2)
+    raw.push_bytes([7, 8])
+    raw.push_u64_be(0x2000_0000_0000_0000 | 20_000)
+    raw.push_u32_be(3)
+    raw.push_bytes([1, 2, 3])
+    let d = bscrcpy.protocol.Demuxer.audio()
+    let seen: Vec<bscrcpy.protocol.Event> = []
+    let sizes: Vec<u64> = []
+    for i in 0..raw.len() {
+        d.push(raw.view_range(i, i + 1))
+        while d.next()? is .Some(ev) {
+            seen.push(ev)
+            sizes.push(d.payload().len())
+        }
+    }
+    assert seen.len() == 3 && !d.is_mid_message()
+    assert seen[0] is .AudioReady(.Opus)
+    assert seen[1] is .Packet(c) && c.is_config && c.pts_us is .None
+    assert seen[2] is .Packet(p) && p.is_key && p.pts_us == .Some(20_000)
+    assert sizes == [0, 2, 3]
+}
+
+test "audio stream refusals" {
+    assert (try bscrcpy.protocol.parse_audio_codec_id(0)) is .Err(.StreamDisabled)
+    assert (try bscrcpy.protocol.parse_audio_codec_id(1)) is .Err(.DeviceConfig)
+    assert (try bscrcpy.protocol.parse_audio_codec_id(0x6832_3634)) is .Err(.UnknownCodec { .. })
+    let d = bscrcpy.protocol.Demuxer.audio()
+    d.push([0, 0x61, 0x61, 0x63, 0x80, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0])
+    assert d.next()? is .Some(.AudioReady(.Aac))
+    assert (try d.next()) is .Err(.UnexpectedSession)
+}

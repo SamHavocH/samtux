@@ -1,0 +1,58 @@
+# Builds the last commit of this checkout: `cd packaging/arch && makepkg -si`.
+# It lives here because makepkg would write over the project's own `src/` at the root.
+
+pkgname=bscrcpy-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Mirror and control an Android device over adb, written in Blood'
+arch=('x86_64')
+# This is the license of the bundled scrcpy-server; bscrcpy itself does not state one yet.
+license=('Apache-2.0')
+# makepkg pins the FFmpeg libraries to the major versions used in the build. The program reads
+# their structs directly and refuses any other.
+depends=('glibc' 'sdl2' 'android-tools' 'ffmpeg' 'libavcodec.so' 'libavutil.so' 'libswresample.so')
+makedepends=('git' 'clang' 'lld')
+provides=('bscrcpy')
+conflicts=('bscrcpy')
+_blood=0.0.25
+# Blood is not packaged, so the official toolchain is used from the build directory and left there.
+source=("bscrcpy::git+file://$(realpath "$startdir/../..")"
+        "https://github.com/anomalyco/blood/releases/download/v$_blood/blood-$_blood-linux-x86_64.tar.gz")
+noextract=("blood-$_blood-linux-x86_64.tar.gz")
+sha256sums=('SKIP'
+            '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84')
+
+pkgver() {
+  cd bscrcpy
+  printf '%s.r%s.g%s' "$(sed -n 's/^ *version: "\(.*\)"$/\1/p' package.blood)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  mkdir -p blood home
+  tar -xzf "blood-$_blood-linux-x86_64.tar.gz" -C blood
+}
+
+# A private HOME keeps the build away from any Blood the user has installed.
+_run_blood() {
+  HOME="$srcdir/home" BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off \
+    "$srcdir/blood/blood" "$@"
+}
+
+build() {
+  cd bscrcpy
+  mkdir -p build
+  _run_blood build --release -o build/bscrcpy
+}
+
+check() {
+  cd bscrcpy
+  _run_blood check
+  _run_blood test
+}
+
+package() {
+  cd bscrcpy
+  install -Dm755 build/bscrcpy -t "$pkgdir/usr/bin"
+  install -Dm644 assets/scrcpy-server -t "$pkgdir/usr/share/bscrcpy"
+}
