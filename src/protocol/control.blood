@@ -1,0 +1,182 @@
+/// Client-to-device control messages and the device's replies (scrcpy 5.1). Pure.
+namespace bscrcpy.protocol
+
+pub const POINTER_MOUSE: u64 = 0xffff_ffff_ffff_ffff
+/// The official client caps a whole control message at 256 KiB.
+pub const MAX_CLIPBOARD: u64 = 262_130
+pub const MAX_TEXT: u64 = 300
+
+pub const BUTTON_PRIMARY: u32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum KeyAction {
+    Down
+    Up
+}
+
+@derive(Copy, Eq, Show)
+pub enum TouchAction {
+    Down
+    Up
+    Move
+}
+
+/// A point in video pixels plus the video size it was measured against. The device drops the
+/// event when the size is no longer the current one, so a rotation cannot misplace a tap.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub x: i32
+    pub y: i32
+    pub width: u16
+    pub height: u16
+}
+
+@derive(Eq, Show)
+pub enum ControlMsg {
+    Keycode { action: KeyAction, keycode: u32, repeat: u32, metastate: u32 }
+    Text { text: str }
+    Touch { action: TouchAction, pointer: u64, at: Position, pressure: f32, action_button: u32, buttons: u32 }
+    Scroll { at: Position, horizontal: f32, vertical: f32, buttons: u32 }
+    BackOrScreenOn { action: KeyAction }
+    SetClipboard { sequence: u64, paste: bool, text: str }
+    SetDisplayPower { on: bool }
+}
+
+priv fn key_action(a: KeyAction) -> u8 {
+    match a {
+        .Down => 0,
+        .Up => 1,
+    }
+}
+
+priv fn touch_action(a: TouchAction) -> u8 {
+    match a {
+        .Down => 0,
+        .Up => 1,
+        .Move => 2,
+    }
+}
+
+priv fn push_position(mut out: std.bytes.Bytes, p: Position) {
+    out.push_u32_be(p.x.to_u32())
+    out.push_u32_be(p.y.to_u32())
+    out.push_u16_be(p.width)
+    out.push_u16_be(p.height)
+}
+
+/// `[0, 1]` as unsigned 16-bit fixed point; `1.0` saturates to `0xffff`.
+pub fn unsigned_fixed16(f: f32) -> u16 {
+    let v = (f * 65536.0).to_u32()
+    if v > 0xffff { 0xffff } else { v.to_u16() }
+}
+
+/// `[-1, 1]` as signed 16-bit fixed point; `1.0` saturates to `0x7fff`.
+pub fn signed_fixed16(f: f32) -> i16 {
+    let v = (f * 32768.0).to_i32()
+    if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v.to_i16() }
+}
+
+/// The longest prefix of `s` that fits in `max` bytes without splitting a character.
+priv fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[0..s.floor_char_boundary(max)].clone()
+}
+
+/// Appends the wire form of `m`.
+pub fn ControlMsg.write(m: ControlMsg, mut out: std.bytes.Bytes) {
+    match m {
+        .Keycode { action, keycode, repeat, metastate } => {
+            out.push_byte(0)
+            out.push_byte(key_action(action))
+            out.push_u32_be(keycode)
+            out.push_u32_be(repeat)
+            out.push_u32_be(metastate)
+        }
+        .Text(text) => {
+            let t = clip(text, MAX_TEXT)
+            out.push_byte(1)
+            out.push_u32_be(t.len().to_u32())
+            out.push_str(t)
+        }
+        .Touch { action, pointer, at, pressure, action_button, buttons } => {
+            out.push_byte(2)
+            out.push_byte(touch_action(action))
+            out.push_u64_be(pointer)
+            push_position(mut out, at)
+            out.push_u16_be(unsigned_fixed16(pressure))
+            out.push_u32_be(action_button)
+            out.push_u32_be(buttons)
+        }
+        .Scroll { at, horizontal, vertical, buttons } => {
+            out.push_byte(3)
+            push_position(mut out, at)
+            // The wire range [-1, 1] stands for [-16, 16] wheel steps.
+            out.push_u16_be(signed_fixed16(horizontal / 16.0).to_u16())
+            out.push_u16_be(signed_fixed16(vertical / 16.0).to_u16())
+            out.push_u32_be(buttons)
+        }
+        .BackOrScreenOn(action) => {
+            out.push_byte(4)
+            out.push_byte(key_action(action))
+        }
+        .SetClipboard { sequence, paste, text } => {
+            let t = clip(text, MAX_CLIPBOARD)
+            out.push_byte(9)
+            out.push_u64_be(sequence)
+            out.push_byte(if paste { 1 } else { 0 })
+            out.push_u32_be(t.len().to_u32())
+            out.push_str(t)
+        }
+        .SetDisplayPower(on) => {
+            out.push_byte(10)
+            out.push_byte(if on { 1 } else { 0 })
+        }
+    }
+}
+
+/// What the device says back on the control socket.
+@derive(Eq, Show)
+pub enum DeviceMsg {
+    Clipboard { text: str }
+    AckClipboard { sequence: u64 }
+    /// Output report of a virtual HID device; this client creates none.
+    UhidOutput
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceMsgError {
+    UnknownType { tag: u8 }
+    TooLong { size: u32 }
+    NotUtf8
+}
+
+/// Reads one message from the front of `raw` with its length, or `.None` if it is incomplete.
+pub fn parse_device_msg(raw: [u8]) -> Option<(DeviceMsg, u64)> fails { DeviceMsgError } {
+    if raw.len() == 0 { return .None }
+    match raw[0] {
+        0 => {
+            if raw.len() < 5 { return .None }
+            let size = std.bytes.load_u32_be(raw, 1)
+            if size > 262_144 { fail DeviceMsgError.TooLong { size } }
+            let end = 5 + size.to_u64()
+            if raw.len() < end { return .None }
+            let text = try {
+                std.text.from_utf8_slice(raw[5..end])?
+            } catch {
+                std.Malformed { .. } => fail DeviceMsgError.NotUtf8,
+            }
+            .Some((DeviceMsg.Clipboard(text), end))
+        }
+        1 => {
+            if raw.len() < 9 { return .None }
+            .Some((DeviceMsg.AckClipboard(std.bytes.load_u64_be(raw, 1)), 9))
+        }
+        2 => {
+            if raw.len() < 5 { return .None }
+            let end = 5 + std.bytes.load_u16_be(raw, 3).to_u64()
+            if raw.len() < end { return .None }
+            .Some((DeviceMsg.UhidOutput, end))
+        }
+        tag => fail DeviceMsgError.UnknownType { tag },
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "bscrcpy"
+    version: "0.1.0"
+    entry: "bscrcpy.main"
+    ffi: Ffi {
+        symbols: ["av_*", "avcodec_*", "avutil_version", "SDL_*", "memcpy"]
+        linux: Link { libs: ["avcodec", "avutil", "SDL2"] }
+    }
+}

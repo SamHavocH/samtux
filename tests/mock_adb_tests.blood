@@ -1,0 +1,43 @@
+/// Session set-up against recorded `adb` and an in-process server.
+namespace bscrcpy.adb_tests
+
+priv const TWO: str = "* daemon started successfully\nList of devices attached\nABC123\tdevice\n192.168.0.9:5555\tdevice\n\n"
+priv const ONE: str = "List of devices attached\nABC123\tdevice\nZZZ\tunauthorized\n\n"
+
+test "device listing" {
+    let d = bscrcpy.adb.parse_devices(ONE)
+    assert d.len() == 2
+    assert d[0].serial == "ABC123" && d[0].state == "device"
+    assert d[1].state == "unauthorized"
+}
+
+test "choosing a device" {
+    assert bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(ONE), "")? == "ABC123"
+    assert bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(TWO), "192.168.0.9:5555")? == "192.168.0.9:5555"
+    assert (try bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(TWO), "")) is .Err(.Ambiguous(_))
+    assert (try bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(ONE), "ZZZ")) is .Err(.NotReady { .. })
+    assert (try bscrcpy.adb.pick_device(bscrcpy.adb.parse_devices(ONE), "nope")) is .Err(.NotFound(_))
+    assert (try bscrcpy.adb.pick_device([], "")) is .Err(.NoDevice)
+}
+
+test "prepare pushes, then forwards" {
+    let log = Shared.new(Mutex.new<Vec<str>>([]))
+    defer log.release_mutex()
+    provide { bscrcpy.adb.Adb.Recorded(ONE.clone(), log.share()) } {
+        assert bscrcpy.adb.prepare("", "/srv/scrcpy-server", 27183, 0x0abc_def1)? == "ABC123"
+    }
+    let seen = log.with_mutex { v => v.clone() }
+    assert seen == [
+        "devices",
+        "-s ABC123 push /srv/scrcpy-server /data/local/tmp/bscrcpy-server.jar",
+        "-s ABC123 forward tcp:27183 localabstract:scrcpy_0abcdef1",
+    ]
+}
+
+test "server arguments" {
+    let args = std.text.join(bscrcpy.adb.server_args("S", 0x12, bscrcpy.adb.ServerOptions { max_size: 1280, stay_awake: true, control: false }), " ")
+    assert args.starts_with("-s S shell CLASSPATH=/data/local/tmp/bscrcpy-server.jar app_process / com.genymobile.scrcpy.Server 5.1 scid=00000012 ")
+    assert args.contains(" tunnel_forward=true audio=false video_codec=h264 max_size=1280")
+    assert args.contains("control=false") && args.contains("stay_awake=true")
+    assert !args.contains("max_fps")
+}

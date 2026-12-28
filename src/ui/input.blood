@@ -1,0 +1,184 @@
+/// Keyboard and mouse to control messages. Pure, except for what `Action` asks the caller to do.
+namespace bscrcpy.ui
+
+priv const KEY_HOME: u32 = 3
+priv const KEY_BACK: u32 = 4
+priv const KEY_VOLUME_UP: u32 = 24
+priv const KEY_VOLUME_DOWN: u32 = 25
+priv const KEY_POWER: u32 = 26
+priv const KEY_APP_SWITCH: u32 = 187
+
+priv const MOD_CTRL: u32 = 0x00c0
+/// Left Alt or left Super starts a shortcut. Right Alt is AltGr and types characters.
+priv const MOD_SHORTCUT: u32 = 0x0500
+
+/// What an event leads to.
+@derive(Eq, Show)
+pub enum Action {
+    Nothing
+    Quit
+    Redraw
+    Send { msg: bscrcpy.protocol.ControlMsg }
+    /// Press and release, for buttons that have no "held" state here.
+    Tap { keycode: u32 }
+    /// Copy the desktop clipboard to the device and paste it there.
+    Paste
+    SyncClipboard
+    ToggleScreen
+}
+
+/// SDL key to Android key, for keys that do not type text.
+priv fn special_key(sym: u32) -> Option<u32> {
+    match sym {
+        0x0d => .Some(66),          // Enter
+        0x1b => .Some(111),         // Escape
+        0x08 => .Some(67),          // Backspace
+        0x09 => .Some(61),          // Tab
+        0x7f => .Some(112),         // Delete
+        0x4000_0049 => .Some(124),  // Insert
+        0x4000_004a => .Some(122),  // Home
+        0x4000_004b => .Some(92),   // Page Up
+        0x4000_004d => .Some(123),  // End
+        0x4000_004e => .Some(93),   // Page Down
+        0x4000_004f => .Some(22),   // Right
+        0x4000_0050 => .Some(21),   // Left
+        0x4000_0051 => .Some(20),   // Down
+        0x4000_0052 => .Some(19),   // Up
+        0x4000_0058 => .Some(160),  // keypad Enter
+        0x4000_00e0 => .Some(113),  // left Ctrl
+        0x4000_00e1 => .Some(59),   // left Shift
+        0x4000_00e4 => .Some(114),  // right Ctrl
+        0x4000_00e5 => .Some(60),   // right Shift
+        _ => .None,
+    }
+}
+
+/// Letters and digits, sent as keys only together with Ctrl.
+priv fn typing_key(sym: u32) -> Option<u32> {
+    if sym >= 'a' && sym <= 'z' { return .Some(sym - 'a' + 29) }
+    if sym >= '0' && sym <= '9' { return .Some(sym - '0' + 7) }
+    .None
+}
+
+/// SDL modifier bits to Android meta state.
+pub fn metastate(mods: u32) -> u32 {
+    let m: u32 = 0
+    if mods & 0x0001 != 0 { m |= 0x41 }
+    if mods & 0x0002 != 0 { m |= 0x81 }
+    if mods & 0x0040 != 0 { m |= 0x3000 }
+    if mods & 0x0080 != 0 { m |= 0x5000 }
+    if mods & 0x1000 != 0 { m |= 0x20_0000 }
+    if mods & 0x2000 != 0 { m |= 0x10_0000 }
+    m
+}
+
+priv fn shortcut(sym: u32) -> Action {
+    let plain: u8 = if sym < 128 { sym.to_u8() } else { 0 }
+    match plain {
+        'h' => Action.Tap(KEY_HOME),
+        'b' => Action.Tap(KEY_BACK),
+        's' => Action.Tap(KEY_APP_SWITCH),
+        'p' => Action.Tap(KEY_POWER),
+        'o' => Action.ToggleScreen,
+        'v' => Action.Paste,
+        'q' => Action.Quit,
+        _ => match sym {
+            0x4000_0052 => Action.Tap(KEY_VOLUME_UP),
+            0x4000_0051 => Action.Tap(KEY_VOLUME_DOWN),
+            _ => Action.Nothing,
+        },
+    }
+}
+
+/// Mouse state that outlives one event.
+pub struct Input {
+    /// A finger is down on the device.
+    priv touching: bool
+    /// Where the pointer last was, for wheel events, which carry no position.
+    priv x: i32
+    priv y: i32
+    priv repeat: u32
+    /// Letters and digits sent as pressed keys, so that exactly those are released.
+    priv held: Vec<u32>
+}
+
+pub fn Input.new() -> Input { Input { touching: false, x: 0, y: 0, repeat: 0, held: [] } }
+
+priv fn touch(action: bscrcpy.protocol.TouchAction, at: bscrcpy.protocol.Position) -> Action {
+    let up = action == bscrcpy.protocol.TouchAction.Up
+    let moving = action == bscrcpy.protocol.TouchAction.Move
+    Action.Send(bscrcpy.protocol.ControlMsg.Touch {
+        action,
+        pointer: bscrcpy.protocol.POINTER_MOUSE,
+        at,
+        pressure: if up { 0.0 } else { 1.0 },
+        action_button: if moving { 0 } else { bscrcpy.protocol.BUTTON_PRIMARY },
+        buttons: if up { 0 } else { bscrcpy.protocol.BUTTON_PRIMARY },
+    })
+}
+
+priv fn Input.key(mut i: Input, down: bool, repeat: bool, sym: u32, mods: u32) -> Action {
+    if mods & MOD_SHORTCUT != 0 {
+        return if down && !repeat { shortcut(sym) } else { Action.Nothing }
+    }
+    let ctrl = mods & MOD_CTRL != 0
+    if ctrl && sym == 'v' { return if down && !repeat { Action.Paste } else { Action.Nothing } }
+    let code = special_key(sym)
+    if code is .None && typing_key(sym) is .Some(letter) {
+        let was_held = i.held.contains(letter)
+        if down && ctrl {
+            if !was_held { i.held.push(letter) }
+            code = .Some(letter)
+        } else if !down && was_held {
+            // Ctrl may have been let go first.
+            i.held = i.held.filter { k => k != letter }
+            code = .Some(letter)
+        }
+    }
+    let .Some(keycode) = code else { return Action.Nothing }
+    i.repeat = if repeat { i.repeat + 1 } else { 0 }
+    Action.Send(bscrcpy.protocol.ControlMsg.Keycode {
+        action: if down { bscrcpy.protocol.KeyAction.Down } else { bscrcpy.protocol.KeyAction.Up },
+        keycode, repeat: i.repeat, metastate: metastate(mods),
+    })
+}
+
+/// Decides what `ev` does, given where the picture is drawn. `video` is the size of the picture
+/// on screen; the device ignores positions measured against an outdated size.
+pub fn Input.handle(mut i: Input, ev: InputEvent, at: bscrcpy.ffi.Rect, video: Size) -> Action {
+    match ev {
+        .Quit => Action.Quit,
+        .Expose => Action.Redraw,
+        .ClipboardChanged => Action.SyncClipboard,
+        .Text(text) => Action.Send(bscrcpy.protocol.ControlMsg.Text(text.clone())),
+        .Key { down, repeat, sym, mods } => i.key(down, repeat, sym, mods),
+        .Motion { x, y, left_held: _ } => {
+            i.x = x
+            i.y = y
+            if !i.touching { return Action.Nothing }
+            let .Some(p) = to_video(x, y, at, video, true) else { return Action.Nothing }
+            touch(.Move, p)
+        }
+        .Button { down, button, x, y } => {
+            i.x = x
+            i.y = y
+            match button {
+                .Left => {
+                    if !down && !i.touching { return Action.Nothing }
+                    let .Some(p) = to_video(x, y, at, video, !down) else { return Action.Nothing }
+                    i.touching = down
+                    touch(if down { .Down } else { .Up }, p)
+                }
+                .Right => Action.Send(bscrcpy.protocol.ControlMsg.BackOrScreenOn(
+                    if down { bscrcpy.protocol.KeyAction.Down } else { bscrcpy.protocol.KeyAction.Up },
+                )),
+                .Middle => if down { Action.Tap(KEY_HOME) } else { Action.Nothing },
+                .Other => Action.Nothing,
+            }
+        }
+        .Wheel { horizontal, vertical } => {
+            let .Some(p) = to_video(i.x, i.y, at, video, false) else { return Action.Nothing }
+            Action.Send(bscrcpy.protocol.ControlMsg.Scroll { at: p, horizontal, vertical, buttons: 0 })
+        }
+    }
+}

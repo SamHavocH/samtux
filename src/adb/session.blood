@@ -1,0 +1,139 @@
+/// Life of the remote server: push it, open the tunnel, start it, connect, and take it all down.
+namespace bscrcpy.adb
+
+pub const DEVICE_SERVER_PATH: str = "/data/local/tmp/bscrcpy-server.jar"
+
+priv const CONNECT_ATTEMPTS: u64 = 100
+priv const CONNECT_PAUSE_NS: u64 = 100_000_000
+
+/// What the remote server is asked to do. Zero means "let the server decide".
+@derive(Copy)
+pub struct ServerOptions {
+    pub codec: bscrcpy.protocol.VideoCodec = bscrcpy.protocol.VideoCodec.H264
+    pub max_size: u64 = 0
+    pub max_fps: u64 = 0
+    pub bit_rate: u64 = 0
+    pub control: bool = true
+    pub stay_awake: bool = false
+}
+
+pub enum SessionError {
+    Adb { error: AdbError }
+    Pick { error: PickError }
+    /// The server process ended before it accepted a connection; its log is on the terminal.
+    ServerExited
+    /// The tunnel is open but the server never answered.
+    NoAnswer
+    Io { error: std.sys.IoError }
+}
+
+/// The abstract socket name for a session id, a 31-bit random number.
+pub fn socket_name(scid: u32) -> str {
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(scid.to_u64(), 8, .Lower)
+    "scrcpy_${hex.to_str() ?? ""}"
+}
+
+/// The `adb` arguments that start the server. The audio stream is always off.
+pub fn server_args(serial: str, scid: u32, o: ServerOptions) -> Vec<str> {
+    let hex = socket_name(scid).replace("scrcpy_", "")
+    let args: Vec<str> = [
+        "-s", serial.clone(), "shell", "CLASSPATH=$DEVICE_SERVER_PATH", "app_process", "/",
+        "com.genymobile.scrcpy.Server", bscrcpy.protocol.SERVER_VERSION.clone(),
+        "scid=$hex", "log_level=info", "tunnel_forward=true", "audio=false",
+        "video_codec=${o.codec.name()}",
+    ]
+    if o.max_size > 0 { args.push("max_size=${o.max_size}") }
+    if o.max_fps > 0 { args.push("max_fps=${o.max_fps}") }
+    if o.bit_rate > 0 { args.push("video_bit_rate=${o.bit_rate}") }
+    if !o.control { args.push("control=false") }
+    if o.stay_awake { args.push("stay_awake=true") }
+    args
+}
+
+/// Pushes the server and opens `tcp:port`; answers the serial of the device in use.
+pub fn prepare(wanted: str, server_file: str, port: u16, scid: u32) -> str from {} needs { Adb } fails { SessionError } {
+    try {
+        let serial = pick_device(parse_devices(Adb.run(["devices"])?), wanted)?
+        let _ = Adb.run(["-s", serial.clone(), "push", server_file.clone(), DEVICE_SERVER_PATH.clone()])?
+        let _ = Adb.run(["-s", serial.clone(), "forward", "tcp:$port", "localabstract:${socket_name(scid)}"])?
+        serial
+    } catch {
+        AdbError { command, detail } => fail SessionError.Adb(AdbError { command, detail }),
+        e => fail SessionError.Pick(e),
+    }
+}
+
+/// Closes the tunnel. Open connections survive it, so this runs as soon as they are made.
+pub fn close_tunnel(serial: str, port: u16) needs { Adb } {
+    let _ = try Adb.run(["-s", serial.clone(), "forward", "--remove", "tcp:$port"])
+}
+
+/// A running server with its sockets.
+pub linear struct Session {
+    pub video: std.os.Fd
+    pub control: Option<std.os.Fd>
+    priv child: std.sys.IoChild
+}
+
+/// Starts the server and connects. The video socket comes back just past the dummy byte.
+pub fn Session.start(adb_program: str, serial: str, port: u16, scid: u32, o: ServerOptions) -> Session needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { SessionError } {
+    let cmd = std.sys.command(adb_program)
+    for a in server_args(serial, scid, o) { std.sys.arg(mut cmd, a) }
+    let spawn = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, spawn)?
+        errdefer std.sys.IoChild.abort(move child)
+        let video = dial_first(mut child, port)?
+        errdefer std.sys.Net.close_quiet(move video)
+        // The server accepts every socket before it sends the device name.
+        let control: Option<std.os.Fd> = if o.control {
+            .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+        } else {
+            .None
+        }
+        Session { video: move video, control: move control, child: move child }
+    } catch {
+        std.sys.IoError { kind, path } => fail SessionError.Io(std.sys.IoError { kind, path }),
+        e => fail e,
+    }
+}
+
+/// `adb forward` accepts at once even when nobody listens on the device, so only the dummy byte
+/// proves the server is there. Retry until it comes.
+priv fn dial_first(mut child: std.sys.IoChild, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { SessionError, std.sys.IoError } {
+    for _ in 0..CONNECT_ATTEMPTS {
+        if child.try_wait()? is .Some(_) { fail SessionError.ServerExited }
+        if try_dial(port) is .Some(fd) { return fd }
+        std.sys.Clock.sleep(std.time.nanos(CONNECT_PAUSE_NS))
+    }
+    fail SessionError.NoAnswer
+}
+
+/// One connection that delivered its dummy byte, or `.None`.
+priv fn try_dial(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        let first = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(fd, mut first, 1)? == 1 { return .Some(move fd) }
+        std.sys.Net.close_quiet(move fd)
+        .None
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Hangs up, which makes the server clean up and exit, and reaps the `adb` process.
+pub fn Session.close(move s: Session) needs { std.sys.Process, std.sys.Net } {
+    let Session { video, control, child } = move s
+    std.sys.Net.close_quiet(move video)
+    match move control {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {}
+    }
+    let _ = try child.wait_within(2_000_000_000)
+    std.sys.IoChild.abort(move child)
+}

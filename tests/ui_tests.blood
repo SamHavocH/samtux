@@ -1,0 +1,95 @@
+/// Geometry and input translation, without a window.
+namespace bscrcpy.ui_tests
+
+priv const VIDEO: bscrcpy.ui.Size = bscrcpy.ui.Size { width: 1080, height: 2400 }
+
+priv fn rect(x: i32, y: i32, w: i32, h: i32) -> bscrcpy.ffi.Rect { bscrcpy.ffi.Rect { x, y, w, h } }
+
+test "picture keeps its shape inside the window" {
+    assert bscrcpy.ui.fit(VIDEO, bscrcpy.ui.Size { width: 540, height: 1200 }) == rect(0, 0, 540, 1200)
+    assert bscrcpy.ui.fit(VIDEO, bscrcpy.ui.Size { width: 1000, height: 1200 }) == rect(230, 0, 540, 1200)
+    assert bscrcpy.ui.fit(VIDEO, bscrcpy.ui.Size { width: 540, height: 2000 }) == rect(0, 400, 540, 1200)
+}
+
+test "first window fits the monitor" {
+    assert bscrcpy.ui.initial_size(VIDEO, .Some(rect(0, 0, 2560, 1400))) == bscrcpy.ui.Size { width: 567, height: 1260 }
+    assert bscrcpy.ui.initial_size(VIDEO, .None) == VIDEO
+}
+
+test "rotation swaps the window" {
+    let turned = bscrcpy.ui.resized(VIDEO, bscrcpy.ui.Size { width: 540, height: 1200 }, bscrcpy.ui.Size { width: 2400, height: 1080 })
+    assert turned == bscrcpy.ui.Size { width: 1200, height: 540 }
+}
+
+/// Every pixel of the picture maps into the video, and corners map to corners.
+test "mapped points stay inside the video" (seed: u64, mut t: std.Tape) {
+    let window = bscrcpy.ui.Size { width: t.uint_span(1, 3000).to_i32(), height: t.uint_span(1, 3000).to_i32() }
+    let at = bscrcpy.ui.fit(VIDEO, window)
+    assert at.x >= 0 && at.y >= 0 && at.x + at.w <= window.width && at.y + at.h <= window.height
+    let x = t.int_span(-500, 3500).to_i32()
+    let y = t.int_span(-500, 3500).to_i32()
+    let p = bscrcpy.ui.to_video(x, y, at, VIDEO, true)
+    assert p is .Some(q) && q.x >= 0 && q.x < 1080 && q.y >= 0 && q.y < 2400
+    assert bscrcpy.ui.to_video(at.x, at.y, at, VIDEO, false) is .Some(q) && q.x == 0 && q.y == 0
+    assert bscrcpy.ui.to_video(at.x + at.w, at.y, at, VIDEO, false) is .None
+}
+
+priv fn raw_event(kind: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(56)
+    b.put_u32_le(0, kind)
+    b
+}
+
+test "SDL events decode" {
+    let key = raw_event(0x300)
+    key.set(12, 1)
+    key.put_u32_le(20, 0x0d)
+    key.put_u16_le(24, 0x40)
+    assert bscrcpy.ui.decode_event(key) == .Some(bscrcpy.ui.InputEvent.Key { down: true, repeat: false, sym: 13, mods: 0x40 })
+    let text = raw_event(0x303)
+    text.copy_from_str(12, "ção", 0, 5)
+    assert bscrcpy.ui.decode_event(text) == .Some(bscrcpy.ui.InputEvent.Text("ção"))
+    let click = raw_event(0x401)
+    click.set(16, 1)
+    click.set(17, 1)
+    click.put_u32_le(20, 30)
+    click.put_u32_le(24, 40)
+    assert bscrcpy.ui.decode_event(click) == .Some(bscrcpy.ui.InputEvent.Button { down: true, button: .Left, x: 30, y: 40 })
+    assert bscrcpy.ui.decode_event(raw_event(0x100)) == .Some(bscrcpy.ui.InputEvent.Quit)
+    assert bscrcpy.ui.decode_event(raw_event(0x7777)) is .None
+}
+
+test "a drag may leave the picture, a click may not start outside" {
+    let at = rect(230, 0, 540, 1200)
+    let i = bscrcpy.ui.Input.new()
+    assert i.handle(bscrcpy.ui.InputEvent.Button { down: true, button: .Left, x: 10, y: 10 }, at, VIDEO) == bscrcpy.ui.Action.Nothing
+    assert i.handle(bscrcpy.ui.InputEvent.Motion { x: 300, y: 10, left_held: true }, at, VIDEO) == bscrcpy.ui.Action.Nothing
+    assert i.handle(bscrcpy.ui.InputEvent.Button { down: true, button: .Left, x: 500, y: 600 }, at, VIDEO) is .Send(.Touch { action, at, .. }) && action is .Down && at.x == 540 && at.y == 1200
+    assert i.handle(bscrcpy.ui.InputEvent.Motion { x: 0, y: 600, left_held: true }, at, VIDEO) is .Send(.Touch { action, at, .. }) && action is .Move && at.x == 0
+    assert i.handle(bscrcpy.ui.InputEvent.Button { down: false, button: .Left, x: 0, y: 600 }, at, VIDEO) is .Send(.Touch { action, buttons, .. }) && action is .Up && buttons == 0
+}
+
+priv fn press(sym: u32, mods: u32) -> bscrcpy.ui.InputEvent {
+    bscrcpy.ui.InputEvent.Key { down: true, repeat: false, sym, mods }
+}
+
+priv fn release(sym: u32) -> bscrcpy.ui.InputEvent {
+    bscrcpy.ui.InputEvent.Key { down: false, repeat: false, sym, mods: 0 }
+}
+
+test "keys, shortcuts and typing" {
+    let at = rect(0, 0, 540, 1200)
+    let i = bscrcpy.ui.Input.new()
+    assert i.handle(press(13, 0), at, VIDEO) is .Send(.Keycode { keycode, .. }) && keycode == 66
+    // A plain letter arrives as text, not as a key.
+    assert i.handle(press('a', 0), at, VIDEO) == bscrcpy.ui.Action.Nothing
+    assert i.handle(release('a'), at, VIDEO) == bscrcpy.ui.Action.Nothing
+    assert i.handle(press('a', 0x40), at, VIDEO) is .Send(.Keycode { keycode, metastate, .. }) && keycode == 29 && metastate == 0x3000
+    // Ctrl may be let go first; the letter must still be released, once.
+    assert i.handle(release('a'), at, VIDEO) is .Send(.Keycode { action, keycode, .. }) && action is .Up && keycode == 29
+    assert i.handle(release('a'), at, VIDEO) == bscrcpy.ui.Action.Nothing
+    assert i.handle(press('v', 0x40), at, VIDEO) == bscrcpy.ui.Action.Paste
+    assert i.handle(press('h', 0x100), at, VIDEO) == bscrcpy.ui.Action.Tap(3)
+    // AltGr is not a shortcut key.
+    assert i.handle(press('h', 0x200), at, VIDEO) == bscrcpy.ui.Action.Nothing
+}

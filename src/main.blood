@@ -1,0 +1,140 @@
+/// `bscrcpy`: mirrors and controls an Android device over adb.
+namespace bscrcpy
+
+/// Mirror and control an Android device over adb.
+@derive(cli.Command)
+@cli.Command(name: "bscrcpy", version: "0.1.0", after_help: "Shortcuts (left Alt or left Super):\n  h home   b back   s recent apps   p power   o device screen on/off\n  v paste  q quit   Up/Down volume\nRight click is back, middle click is home.")
+pub struct Args {
+    @cli.Command(short: "s", help: "Device serial, when several are connected", default: "")
+    serial: str
+    @cli.Command(help: "Local TCP port of the adb tunnel", default: "27183")
+    port: u16
+    @cli.Command(short: "m", help: "Limit the longer video side, in pixels (0: no limit)", default: "0")
+    max_size: u64
+    @cli.Command(help: "Limit the frame rate (0: no limit)", default: "0")
+    max_fps: u64
+    @cli.Command(short: "b", help: "Video bit rate in bits per second (0: server default)", default: "0")
+    bit_rate: u64
+    @cli.Command(help: "Video codec: h264, h265 or av1", default: "h264")
+    codec: str
+    @cli.Command(help: "Decoder: auto, software, nvdec or vaapi", default: "auto")
+    decoder: str
+    @cli.Command(help: "View only; send no input")
+    no_control: bool
+    @cli.Command(help: "Turn the device screen off while mirroring")
+    turn_screen_off: bool
+    @cli.Command(help: "Keep the device awake while plugged in")
+    stay_awake: bool
+    @cli.Command(help: "Print stream metadata instead of opening a window")
+    probe: bool
+    @cli.Command(help: "With --probe, stop after this many frames (0: no limit)", default: "0")
+    frames: u64
+    @cli.Command(help: "Save the first picture to this PPM file and quit", default: "")
+    screenshot: str
+    @cli.Command(help: "The scrcpy-server 5.1 file; found automatically when omitted", default: "")
+    server: str
+    @cli.Command(help: "The adb program", default: "adb")
+    adb: str
+}
+
+/// Where a scrcpy-server of the right version may be, in order.
+priv const SERVER_PLACES: [str; 3] = [
+    "assets/scrcpy-server", "/usr/share/bscrcpy/scrcpy-server", "/usr/share/scrcpy/scrcpy-server",
+]
+
+priv fn find_server(given: str) -> Option<str> from {} needs { std.sys.Fs } {
+    if !given.is_empty() {
+        return if std.sys.Fs.exists(given) ?? false { .Some(given.clone()) } else { .None }
+    }
+    for p in SERVER_PLACES {
+        if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn describe(e: bscrcpy.adb.SessionError) -> str {
+    match e {
+        .Adb(a) => "adb ${a.command}: ${a.detail}",
+        .Pick(p) => match p {
+            .NoDevice => "no device found; connect one with USB debugging on",
+            .NotFound(serial) => "device $serial is not connected",
+            .NotReady { serial, state } => "device $serial is $state; accept the debugging prompt on it",
+            .Ambiguous(serials) => "several devices ($serials); choose one with --serial",
+        },
+        .ServerExited => "the device server stopped before connecting; see its messages above",
+        .NoAnswer => "the device server did not answer",
+        .Io(io) => "$io",
+    }
+}
+
+priv fn explain(e: MirrorError) -> str {
+    match e {
+        .Protocol(p) => "bad data from the device: $p",
+        .Codec(c) => "decoder: $c (try --decoder software)",
+        .Screen(s) => "window: ${s.what}: ${s.detail}",
+        .Io(io) => "$io",
+    }
+}
+
+priv fn complain(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bscrcpy: $text")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let args = cli.parse<Args>(std.os.args()) catch { u => return cli.report(u) }
+    let codec: bscrcpy.protocol.VideoCodec = match args.codec {
+        "h264" => .H264,
+        "h265" => .H265,
+        "av1" => .Av1,
+        _ => return complain("unknown codec ${args.codec}; use h264, h265 or av1"),
+    }
+    let backend: bscrcpy.decoder.Backend = match args.decoder {
+        "auto" => .Auto,
+        "software" => .Software,
+        "nvdec" => .Nvdec,
+        "vaapi" => .Vaapi,
+        _ => return complain("unknown decoder ${args.decoder}; use auto, software, nvdec or vaapi"),
+    }
+    if args.turn_screen_off && (args.no_control || args.probe) {
+        return complain("--turn-screen-off needs the control channel")
+    }
+    let .Some(server) = find_server(args.server) else {
+        return complain("scrcpy-server ${bscrcpy.protocol.SERVER_VERSION} not found; pass --server FILE")
+    }
+    let random = std.sys.Random.bytes(4) catch { std.os.Errno { code } => return complain("no random numbers: errno $code") }
+    // The server reads the id as a signed 32-bit number.
+    let scid = std.bytes.load_u32_le(random, 0) & 0x7fff_ffff
+    let options = bscrcpy.adb.ServerOptions {
+        codec, max_size: args.max_size, max_fps: args.max_fps, bit_rate: args.bit_rate,
+        control: !args.no_control && !args.probe, stay_awake: args.stay_awake,
+    }
+    provide { bscrcpy.adb.Adb.Live(args.adb.clone()) } {
+        let serial = bscrcpy.adb.prepare(args.serial, server, args.port, scid) catch { e => return complain(describe(e)) }
+        let started = try bscrcpy.adb.Session.start(args.adb, serial, args.port, scid, options)
+        bscrcpy.adb.close_tunnel(serial, args.port)
+        match move started {
+            .Err(e) => complain(describe(e)),
+            .Ok(session) => {
+                defer session.close()
+                try {
+                    if args.probe {
+                        probe(session.video, args.frames)?
+                    } else {
+                        // Only granted here; every use of it is in `src/ffi/`.
+                        provide { std.Unsafe } {
+                            provide { bscrcpy.ffi.Native } {
+                                mirror(session.video, session.control, MirrorOptions {
+                                    backend, screen_off: args.turn_screen_off, screenshot: args.screenshot.clone(),
+                                })?
+                            }
+                        }
+                    }
+                    0
+                } catch {
+                    e => complain(explain(e)),
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,212 @@
+/// Byte-exact and property tests of the scrcpy 5.1 protocol; no socket, no device.
+namespace bscrcpy.protocol_tests
+
+priv fn push_handshake(mut out: std.bytes.Bytes, name: str) {
+    out.push_str(name)
+    out.resize(64, 0)
+    out.push_u32_be(0x6832_3634)
+}
+
+priv fn push_session(mut out: std.bytes.Bytes, width: u32, height: u32) {
+    out.push_u32_be(0x8000_0000)
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+}
+
+priv fn push_media(mut out: std.bytes.Bytes, flags_pts: u64, payload: [u8]) {
+    out.push_u64_be(flags_pts)
+    out.push_u32_be(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+priv const CONFIG: u64 = 0x4000_0000_0000_0000
+priv const KEY: u64 = 0x2000_0000_0000_0000
+
+/// Everything a demuxer reported, as comparable text, ending in the failure if there was one.
+priv fn drain(mut d: bscrcpy.protocol.Demuxer, mut log: Vec<str>) -> bool {
+    try {
+        while d.next()? is .Some(ev) {
+            log.push("$ev ${d.device_name} ${digest(d.payload())}")
+        }
+        true
+    } catch {
+        e => {
+            log.push("failed: $e")
+            false
+        }
+    }
+}
+
+/// FNV-1a, enough to notice a payload with shifted bytes.
+@overflow(wrap)
+priv fn digest(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in b {
+        h = (h ^ x.to_u64()) * 0x100_0000_01b3
+    }
+    h
+}
+
+test "handshake, session, config and key frame" {
+    let s = std.bytes.Bytes.new()
+    push_handshake(mut s, "Pixel 8")
+    push_session(mut s, 1080, 2400)
+    push_media(mut s, CONFIG, b"\x00\x00\x00\x01gS")
+    push_media(mut s, KEY | 1234, b"frame")
+    let d = bscrcpy.protocol.Demuxer.new()
+    d.push(s)
+    assert d.next()? == .Some(bscrcpy.protocol.Event.Ready(bscrcpy.protocol.VideoCodec.H264))
+    assert d.device_name == "Pixel 8"
+    assert d.next()? is .Some(.Session(z)) && z.width == 1080 && z.height == 2400 && !z.client_resized
+    assert d.next()? is .Some(.Packet(m)) && m.is_config && m.pts_us is .None && m.size == 6
+    assert d.next()? is .Some(.Packet(m)) && m.is_key && m.pts_us == .Some(1234) && m.size == 5
+    assert d.payload() == b"frame"
+    assert d.next()? is .None
+    assert !d.is_mid_message()
+}
+
+test "rotation is a second session packet" {
+    let s = std.bytes.Bytes.new()
+    push_handshake(mut s, "p")
+    push_session(mut s, 1080, 2400)
+    push_media(mut s, 7, b"x")
+    push_session(mut s, 2400, 1080)
+    let d = bscrcpy.protocol.Demuxer.new()
+    d.push(s)
+    let _ = d.next()?
+    let _ = d.next()?
+    let _ = d.next()?
+    assert d.next()? is .Some(.Session(z)) && z.width == 2400 && z.height == 1080
+}
+
+test "largest timestamp survives the flags" {
+    let s = std.bytes.Bytes.new()
+    s.push_u64_be(KEY | 0x1fff_ffff_ffff_ffff)
+    s.push_u32_be(1)
+    assert bscrcpy.protocol.parse_header(s)? is .Media(m) && m.pts_us == .Some(0x1fff_ffff_ffff_ffff) && m.is_key && !m.is_config
+}
+
+test "damaged headers are refused" {
+    let empty = std.bytes.Bytes.zeroed(12)
+    assert (try bscrcpy.protocol.parse_header(empty)) is .Err(.BadPacketSize { .. })
+    let huge = std.bytes.Bytes.zeroed(8)
+    huge.push_u32_be(0x0400_0001)
+    assert (try bscrcpy.protocol.parse_header(huge)) is .Err(.BadPacketSize { .. })
+    let flat = std.bytes.Bytes.new()
+    push_session(mut flat, 0, 1080)
+    assert (try bscrcpy.protocol.parse_header(flat)) is .Err(.BadVideoSize { .. })
+}
+
+test "codec ids" {
+    assert bscrcpy.protocol.parse_codec_id(0x6832_3635)? == bscrcpy.protocol.VideoCodec.H265
+    assert bscrcpy.protocol.parse_codec_id(0x0061_7631)? == bscrcpy.protocol.VideoCodec.Av1
+    assert (try bscrcpy.protocol.parse_codec_id(0)) is .Err(.StreamDisabled)
+    assert (try bscrcpy.protocol.parse_codec_id(1)) is .Err(.DeviceConfig)
+    assert (try bscrcpy.protocol.parse_codec_id(77)) is .Err(.UnknownCodec { .. })
+}
+
+test "media before the first session is refused" {
+    let s = std.bytes.Bytes.new()
+    push_handshake(mut s, "p")
+    push_media(mut s, 0, b"x")
+    let d = bscrcpy.protocol.Demuxer.new()
+    d.push(s)
+    let _ = d.next()?
+    assert (try d.next()) is .Err(.MissingSession)
+}
+
+/// Splitting the stream anywhere must not change what comes out.
+test "fragmentation does not change the events" (seed: u64, mut t: std.Tape) {
+    let s = std.bytes.Bytes.new()
+    push_handshake(mut s, "Galaxy")
+    push_session(mut s, 720, 1600)
+    let frames = t.pick(6)
+    for i in 0..frames {
+        let body = t.bytes(40)
+        body.push(i.to_u8())
+        push_media(mut s, t.pick(1_000_000) | (if t.bool() { KEY } else { 0 }), body)
+    }
+    let whole = bscrcpy.protocol.Demuxer.new()
+    whole.push(s)
+    let want: Vec<str> = []
+    assert drain(mut whole, mut want)
+
+    let pieces = bscrcpy.protocol.Demuxer.new()
+    let got: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let n = std.num.min(1 + t.pick(30), s.len() - at)
+        pieces.push(s.view_range(at, at + n))
+        assert drain(mut pieces, mut got)
+        at += n
+    }
+    assert got == want
+    assert got.len() == frames + 2
+    assert !pieces.is_mid_message()
+}
+
+/// Hostile bytes may only end in a declared failure: no trap, no endless loop.
+test "random bytes never trap" (seed: u64, mut t: std.Tape) {
+    let s = std.bytes.Bytes.new()
+    if t.bool() {
+        push_handshake(mut s, "x")
+        push_session(mut s, 100, 100)
+    }
+    s.push_bytes(t.bytes(200))
+    let d = bscrcpy.protocol.Demuxer.new()
+    d.push(s)
+    let log: Vec<str> = []
+    let _ = drain(mut d, mut log)
+    assert log.len() <= s.len()
+    let _ = try bscrcpy.protocol.parse_device_msg(s)
+}
+
+// The expected bytes below come from scrcpy's own app/tests/test_control_msg_serialize.c.
+
+priv fn wire(m: bscrcpy.protocol.ControlMsg) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    m.write(mut out)
+    out
+}
+
+test "keycode message" {
+    let m = bscrcpy.protocol.ControlMsg.Keycode { action: .Up, keycode: 66, repeat: 5, metastate: 0x41 }
+    assert wire(m).view_of() == b"\x00\x01\x00\x00\x00\x42\x00\x00\x00\x05\x00\x00\x00\x41"
+}
+
+test "touch message" {
+    let at = bscrcpy.protocol.Position { x: 100, y: 200, width: 1080, height: 1920 }
+    let m = bscrcpy.protocol.ControlMsg.Touch {
+        action: .Down, pointer: 0x1234_5678_8765_4321, at, pressure: 1.0, action_button: 1, buttons: 1,
+    }
+    assert wire(m).view_of() == b"\x02\x00\x12\x34\x56\x78\x87\x65\x43\x21\x00\x00\x00\x64\x00\x00\x00\xc8\x04\x38\x07\x80\xff\xff\x00\x00\x00\x01\x00\x00\x00\x01"
+}
+
+test "scroll message" {
+    let at = bscrcpy.protocol.Position { x: 260, y: 1026, width: 1080, height: 1920 }
+    let m = bscrcpy.protocol.ControlMsg.Scroll { at, horizontal: 16.0, vertical: -16.0, buttons: 1 }
+    assert wire(m).view_of() == b"\x03\x00\x00\x01\x04\x00\x00\x04\x02\x04\x38\x07\x80\x7f\xff\x80\x00\x00\x00\x00\x01"
+}
+
+test "clipboard, text, back and display power messages" {
+    let clip = bscrcpy.protocol.ControlMsg.SetClipboard { sequence: 0x0102_0304_0506_0708, paste: true, text: "hi" }
+    assert wire(clip).view_of() == b"\x09\x01\x02\x03\x04\x05\x06\x07\x08\x01\x00\x00\x00\x02hi"
+    assert wire(bscrcpy.protocol.ControlMsg.Text("ol")).view_of() == b"\x01\x00\x00\x00\x02ol"
+    assert wire(bscrcpy.protocol.ControlMsg.BackOrScreenOn(.Up)).view_of() == b"\x04\x01"
+    assert wire(bscrcpy.protocol.ControlMsg.SetDisplayPower(false)).view_of() == b"\x0a\x00"
+}
+
+test "long text is cut between characters" {
+    let long = "a"
+    for _ in 0..200 { long.push("é") }
+    let raw = wire(bscrcpy.protocol.ControlMsg.Text(long))
+    assert raw.len() == 5 + 299
+    let _ = std.text.from_utf8_slice(raw.view_range(5, raw.len()))?
+}
+
+test "device messages" {
+    assert bscrcpy.protocol.parse_device_msg(b"\x00\x00\x00\x00\x02oi+")? is .Some((.Clipboard(s), n)) && s == "oi" && n == 7
+    assert bscrcpy.protocol.parse_device_msg(b"\x00\x00\x00\x00\x02o")? is .None
+    assert bscrcpy.protocol.parse_device_msg(b"\x01\x00\x00\x00\x00\x00\x00\x00\x07")? is .Some((.AckClipboard(q), n)) && q == 7 && n == 9
+    assert (try bscrcpy.protocol.parse_device_msg(b"\x09")) is .Err(.UnknownType { .. })
+}

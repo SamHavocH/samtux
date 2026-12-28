@@ -1,0 +1,121 @@
+/// Incremental demuxer: feed it whatever the socket returned, take out whole events.
+namespace bscrcpy.protocol
+
+/// What the stream just delivered.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    /// The handshake is over; the name is in `Demuxer.device_name`.
+    Ready { codec: VideoCodec }
+    Session { session: Session }
+    /// An encoded packet; its bytes are `Demuxer.payload` until the next `next` or `push`.
+    Packet { media: MediaHeader }
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    DeviceName
+    CodecId
+    FirstSession
+    Header
+    Payload { media: MediaHeader }
+}
+
+pub struct Demuxer {
+    pub device_name: str
+    priv buf: std.bytes.Bytes
+    /// Bytes of `buf` already consumed; the space comes back on `push`.
+    priv pos: u64
+    priv phase: Phase
+    priv payload_from: u64
+    priv payload_to: u64
+}
+
+/// Starts after the dummy byte, which the connection code reads itself.
+pub fn Demuxer.new() -> Demuxer {
+    Demuxer {
+        device_name: "",
+        buf: std.bytes.Bytes.with_capacity(262_144),
+        pos: 0,
+        phase: Phase.DeviceName,
+        payload_from: 0,
+        payload_to: 0,
+    }
+}
+
+/// Appends received bytes, dropping the ones already consumed.
+pub fn Demuxer.push(mut d: Demuxer, bytes: [u8]) {
+    d.compact()
+    d.buf.push_bytes(bytes)
+}
+
+priv fn Demuxer.compact(mut d: Demuxer) {
+    if d.pos > 0 {
+        d.buf.consume(d.pos)
+        d.pos = 0
+    }
+    d.payload_from = 0
+    d.payload_to = 0
+}
+
+/// Consumes `n` bytes and answers where they start, or `.None` until they have all arrived.
+priv fn Demuxer.take(mut d: Demuxer, n: u64) -> Option<u64> {
+    if d.buf.len() - d.pos < n { return .None }
+    let at = d.pos
+    d.pos += n
+    .Some(at)
+}
+
+/// The bytes of the last `Event.Packet`.
+pub fn Demuxer.payload(d: Demuxer) -> [u8] {
+    d.buf.view_range(d.payload_from, d.payload_to)
+}
+
+/// True when the stream stopped in the middle of something.
+pub fn Demuxer.is_mid_message(d: Demuxer) -> bool {
+    d.buf.len() > d.pos || d.phase != Phase.Header
+}
+
+/// The next whole event, or `.None` when more bytes are needed. After a failure the stream is
+/// out of step and must be dropped.
+pub fn Demuxer.next(mut d: Demuxer) -> Option<Event> fails { ProtocolError } {
+    d.payload_from = 0
+    d.payload_to = 0
+    loop {
+        match d.phase {
+            .DeviceName => {
+                let .Some(at) = d.take(DEVICE_NAME_LEN) else { return .None }
+                d.device_name = parse_device_name(d.buf.view_range(at, at + DEVICE_NAME_LEN))
+                d.phase = Phase.CodecId
+            }
+            .CodecId => {
+                let .Some(at) = d.take(CODEC_ID_LEN) else { return .None }
+                let id = std.bytes.load_u32_be(d.buf.view_of(), at)
+                let codec = parse_codec_id(id)?
+                d.phase = Phase.FirstSession
+                return .Some(Event.Ready(codec))
+            }
+            .FirstSession | .Header => {
+                let first = d.phase == Phase.FirstSession
+                let .Some(at) = d.take(HEADER_LEN) else { return .None }
+                match parse_header(d.buf.view_range(at, at + HEADER_LEN))? {
+                    .Session(session) => {
+                        d.phase = Phase.Header
+                        return .Some(Event.Session(session))
+                    }
+                    .Media(media) => {
+                        if first { fail ProtocolError.MissingSession }
+                        d.phase = Phase.Payload(media)
+                    }
+                }
+            }
+            .Payload(media) => {
+                let size = media.size.to_u64()
+                let .Some(at) = d.take(size) else { return .None }
+                d.payload_from = at
+                d.payload_to = at + size
+                d.phase = Phase.Header
+                return .Some(Event.Packet(media))
+            }
+        }
+    }
+}

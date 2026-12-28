@@ -1,0 +1,297 @@
+/// FFmpeg video decoding. Raw pointers stay in this file: the rest of the program sees `Codec`,
+/// a service over the linear `Decoder`.
+namespace bscrcpy.ffi
+
+priv const EAGAIN: i32 = -11
+priv const AVERROR_EOF: i32 = -541478725
+priv const NO_PTS: i64 = -9223372036854775808
+
+// `enum AVPixelFormat`: the three layouts SDL can upload directly.
+priv const PIX_YUV420P: i32 = 0
+priv const PIX_YUVJ420P: i32 = 12
+priv const PIX_NV12: i32 = 23
+// Pictures that live in GPU memory.
+priv const PIX_VAAPI: i32 = 44
+priv const PIX_CUDA: i32 = 117
+
+/// `offsetof(AVCodecContext, hw_device_ctx)` in libavcodec 63 on 64-bit targets. FFmpeg only
+/// appends fields within a major version, and `open` refuses any other.
+priv const HW_DEVICE_CTX_AT: u64 = 560
+
+/// `offsetof(AVFrame, color_range)` and `colorspace` in libavutil 61, guarded the same way.
+priv const COLOR_RANGE_AT: u64 = 280
+priv const COLOR_SPACE_AT: u64 = 292
+
+@repr(transparent)
+@derive(Copy)
+pub struct CodecRef { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct CtxRef { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct PacketRef { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct FrameRef { priv raw: u64 }
+
+/// Leading fields of `AVPacket`, fixed for a given libavcodec major version.
+@repr(C)
+@derive(Copy)
+priv struct PacketHead {
+    buf: u64
+    pts: i64
+    dts: i64
+    data: u64
+    size: i32
+    stream_index: i32
+    flags: i32
+}
+
+/// Leading fields of `AVFrame`, fixed for a given libavutil major version.
+@repr(C)
+@derive(Copy)
+priv struct FrameHead {
+    data0: u64
+    data1: u64
+    data2: u64
+    data3: u64
+    data4: u64
+    data5: u64
+    data6: u64
+    data7: u64
+    linesize0: i32
+    linesize1: i32
+    linesize2: i32
+    linesize3: i32
+    linesize4: i32
+    linesize5: i32
+    linesize6: i32
+    linesize7: i32
+    extended_data: u64
+    width: i32
+    height: i32
+    nb_samples: i32
+    format: i32
+}
+
+pub extern service AvSys {
+    fn avcodec_version() -> u32 = "avcodec_version";
+    fn avutil_version() -> u32 = "avutil_version";
+    fn log_level(level: i32) = "av_log_set_level";
+    fn find(name: std.ffi.CStr) -> Option<CodecRef> = "avcodec_find_decoder_by_name";
+    fn alloc_ctx(codec: CodecRef) -> Option<CtxRef> = "avcodec_alloc_context3";
+    fn open(ctx: CtxRef, codec: CodecRef, options: u64) -> i32 = "avcodec_open2";
+    fn set_opt(ctx: CtxRef, name: std.ffi.CStr, value: std.ffi.CStr, flags: i32) -> i32 = "av_opt_set";
+    fn send(ctx: CtxRef, packet: PacketRef) -> i32 = "avcodec_send_packet";
+    fn receive(ctx: CtxRef, frame: FrameRef) -> i32 = "avcodec_receive_frame";
+    fn alloc_packet() -> Option<PacketRef> = "av_packet_alloc";
+    fn new_packet(packet: PacketRef, size: i32) -> i32 = "av_new_packet";
+    fn unref_packet(packet: PacketRef) = "av_packet_unref";
+    fn alloc_frame() -> Option<FrameRef> = "av_frame_alloc";
+    fn free_ctx(mut ctx: u64) = "avcodec_free_context";
+    fn free_packet(mut packet: u64) = "av_packet_free";
+    fn free_frame(mut frame: u64) = "av_frame_free";
+    fn unref_frame(frame: FrameRef) = "av_frame_unref";
+    fn create_device(mut device: u64, kind: i32, name: u64, options: u64, flags: i32) -> i32 = "av_hwdevice_ctx_create";
+    fn download(dst: FrameRef, src: FrameRef, flags: i32) -> i32 = "av_hwframe_transfer_data";
+    fn copy(dst: u64, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy";
+}
+
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// Three planes: Y, U, V.
+    Planar
+    /// Two planes: Y, interleaved UV. What GPUs produce.
+    Nv12
+}
+
+/// Which hardware does the decoding.
+@derive(Copy, Eq, Show)
+pub enum Accel {
+    Cpu
+    Nvdec
+    Vaapi
+}
+
+/// How the stream says its YUV values become RGB.
+@derive(Copy, Eq, Show)
+pub enum Matrix {
+    Bt601
+    /// Also what an untagged stream gets, as in the official client.
+    Bt709
+    /// BT.601 over the full 0..255 range.
+    Jpeg
+}
+
+/// Shape of a decoded picture.
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    pub width: i32
+    pub height: i32
+    pub layout: Layout
+    pub matrix: Matrix
+}
+
+/// Addresses of the current picture. Only this namespace can read them.
+@derive(Copy)
+pub struct Planes {
+    priv y: u64
+    priv u: u64
+    priv v: u64
+    priv y_pitch: i32
+    priv u_pitch: i32
+    priv v_pitch: i32
+}
+
+/// An open decoder with the last picture it produced.
+pub linear struct Decoder {
+    priv ctx: CtxRef
+    priv packet: PacketRef
+    priv frame: FrameRef
+    /// Receives pictures copied out of GPU memory.
+    priv host: FrameRef
+    /// Always describes memory owned by `frame` or `host`; `.None` once `send` may have recycled it.
+    priv current: Option<(Picture, Planes)>
+}
+
+@derive(Eq, Show)
+pub enum CodecError {
+    /// The GPU driver is missing or refused.
+    NoDevice { accel: Accel, code: i32 }
+    /// This FFmpeg build has no decoder of that name.
+    Missing { name: str }
+    /// The struct layouts above were written for another FFmpeg major version.
+    WrongVersion { avcodec: u32, avutil: u32 }
+    NoMemory
+    Open { name: str, code: i32 }
+    Decode { code: i32 }
+    UnsupportedFormat { format: i32 }
+}
+
+pub service Codec {
+    /// Opens a decoder by FFmpeg name, such as `h264`. With an accelerator, a stream the GPU
+    /// cannot handle still falls back to the CPU when the decoder has a CPU path.
+    fn open(name: str, accel: Accel) -> Decoder from {} fails { CodecError };
+    /// Queues one packet made of `head` followed by `body`.
+    fn send(mut d: Decoder, head: [u8], body: [u8], pts: Option<u64>) fails { CodecError };
+    /// Takes the next picture, replacing the current one.
+    fn receive(mut d: Decoder) -> Option<Picture> fails { CodecError };
+    fn close(move d: Decoder);
+}
+
+pub layer Codec.Ffmpeg: Codec needs { AvSys, std.Unsafe } {
+    fn open(name: str, accel: Accel) -> Decoder fails { CodecError } {
+        let avcodec = AvSys.avcodec_version() >> 16
+        let avutil = AvSys.avutil_version() >> 16
+        if avcodec != 63 || avutil != 61 { fail CodecError.WrongVersion { avcodec, avutil } }
+        AvSys.log_level(16)
+        provide { std.mem.Arena } {
+            let c_name = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail CodecError.Missing { name: name.clone() } }
+            let .Some(codec) = AvSys.find(c_name) else { fail CodecError.Missing { name: name.clone() } }
+            let .Some(ctx) = AvSys.alloc_ctx(codec) else { fail CodecError.NoMemory }
+            errdefer free_ctx(ctx)
+            // Show every frame as soon as it is complete instead of holding some back.
+            let _ = AvSys.set_opt(ctx, c"flags", c"low_delay", 0)
+            // Frame threading adds a frame of delay per thread; slices do not.
+            let _ = AvSys.set_opt(ctx, c"thread_type", c"slice", 0)
+            let _ = AvSys.set_opt(ctx, c"threads", c"auto", 0)
+            let kind: i32 = match accel {
+                .Cpu => 0,
+                .Nvdec => 2,
+                .Vaapi => 3,
+            }
+            if kind != 0 {
+                let device: u64 = 0
+                let made = AvSys.create_device(mut device, kind, 0, 0, 0)
+                if made < 0 { fail CodecError.NoDevice { accel, code: made } }
+                // The context owns the reference from here on and drops it when freed. FFmpeg's
+                // default format choice prefers the GPU whenever this field is set.
+                std.ffi.MutPtr.from_raw<u64>(ctx.raw + HW_DEVICE_CTX_AT).write(device)
+            }
+            let code = AvSys.open(ctx, codec, 0)
+            if code < 0 { fail CodecError.Open { name: name.clone(), code } }
+            let .Some(packet) = AvSys.alloc_packet() else { fail CodecError.NoMemory }
+            errdefer free_packet(packet)
+            let .Some(frame) = AvSys.alloc_frame() else { fail CodecError.NoMemory }
+            errdefer free_frame(frame)
+            let .Some(host) = AvSys.alloc_frame() else { fail CodecError.NoMemory }
+            Decoder { ctx, packet, frame, host, current: .None }
+        }
+    }
+
+    fn send(mut d: Decoder, head: [u8], body: [u8], pts: Option<u64>) fails { CodecError } {
+        d.current = .None
+        let size = head.len() + body.len()
+        if AvSys.new_packet(d.packet, size.to_i32()) < 0 { fail CodecError.NoMemory }
+        let at: std.ffi.MutPtr<PacketHead> = std.ffi.MutPtr.from_raw<PacketHead>(d.packet.raw)
+        let p = at.read()
+        // `av_new_packet` just allocated `size` bytes (plus padding) at `data`.
+        let _ = AvSys.copy(p.data, head, std.ffi.CSize.from_u64(head.len()))
+        let _ = AvSys.copy(p.data + head.len(), body, std.ffi.CSize.from_u64(body.len()))
+        let stamp: i64 = if pts is .Some(us) { us.to_i64() } else { NO_PTS }
+        at.write(PacketHead { pts: stamp, dts: stamp, ..p })
+        let code = AvSys.send(d.ctx, d.packet)
+        AvSys.unref_packet(d.packet)
+        if code < 0 { fail CodecError.Decode { code } }
+    }
+
+    fn receive(mut d: Decoder) -> Option<Picture> fails { CodecError } {
+        // The call below releases the previous picture even when it has no new one.
+        d.current = .None
+        let code = AvSys.receive(d.ctx, d.frame)
+        if code == EAGAIN || code == AVERROR_EOF { return .None }
+        if code < 0 { fail CodecError.Decode { code } }
+        let f = std.ffi.Ptr.from_raw<FrameHead>(d.frame.raw).read()
+        if f.format == PIX_CUDA || f.format == PIX_VAAPI {
+            AvSys.unref_frame(d.host)
+            let copied = AvSys.download(d.host, d.frame, 0)
+            if copied < 0 { fail CodecError.Decode { code: copied } }
+            f = std.ffi.Ptr.from_raw<FrameHead>(d.host.raw).read()
+        }
+        let layout: Layout = match f.format {
+            PIX_YUV420P | PIX_YUVJ420P => .Planar,
+            PIX_NV12 => .Nv12,
+            format => fail CodecError.UnsupportedFormat { format },
+        }
+        // Colour tags are read from the decoder's own frame; both are 32-bit enums.
+        let range = std.ffi.Ptr.from_raw<i32>(d.frame.raw + COLOR_RANGE_AT).read()
+        let space = std.ffi.Ptr.from_raw<i32>(d.frame.raw + COLOR_SPACE_AT).read()
+        let matrix: Matrix = match space {
+            5 | 6 => if range == 2 { .Jpeg } else { .Bt601 },
+            _ => .Bt709,
+        }
+        let picture = Picture { width: f.width, height: f.height, layout, matrix }
+        d.current = .Some((picture, Planes {
+            y: f.data0, u: f.data1, v: f.data2,
+            y_pitch: f.linesize0, u_pitch: f.linesize1, v_pitch: f.linesize2,
+        }))
+        .Some(picture)
+    }
+
+    fn close(move d: Decoder) {
+        let Decoder { ctx, packet, frame, host, current: _ } = move d
+        free_frame(host)
+        free_frame(frame)
+        free_packet(packet)
+        free_ctx(ctx)
+    }
+}
+
+priv fn free_ctx(c: CtxRef) needs { AvSys } {
+    let raw = c.raw
+    AvSys.free_ctx(mut raw)
+}
+
+priv fn free_packet(p: PacketRef) needs { AvSys } {
+    let raw = p.raw
+    AvSys.free_packet(mut raw)
+}
+
+priv fn free_frame(f: FrameRef) needs { AvSys } {
+    let raw = f.raw
+    AvSys.free_frame(mut raw)
+}

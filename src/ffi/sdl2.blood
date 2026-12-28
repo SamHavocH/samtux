@@ -1,0 +1,248 @@
+/// SDL2 window, video texture and input. Raw pointers stay in this file.
+namespace bscrcpy.ffi
+
+priv const INIT_VIDEO: u32 = 0x20
+priv const POS_UNDEFINED: i32 = 0x1fff_0000
+priv const WINDOW_RESIZABLE: u32 = 0x20
+priv const RENDERER_ACCELERATED: u32 = 2
+priv const FORMAT_IYUV: u32 = 0x5655_5949
+priv const FORMAT_NV12: u32 = 0x3231_564e
+priv const FORMAT_RGB24: u32 = 0x1710_1803
+priv const FORMAT_ARGB8888: u32 = 0x1636_2004
+priv const ACCESS_STREAMING: i32 = 1
+priv const ACCESS_TARGET: i32 = 2
+
+/// Size of `union SDL_Event`.
+pub const EVENT_SIZE: u64 = 56
+
+@repr(transparent)
+@derive(Copy)
+pub struct WindowRef { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct RendererRef { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct TextureRef { priv raw: u64 }
+
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub extern service SdlSys {
+    fn init(flags: u32) -> i32 = "SDL_Init";
+    fn quit() = "SDL_Quit";
+    fn error() -> std.ffi.CStr = "SDL_GetError";
+    fn set_hint(name: std.ffi.CStr, value: std.ffi.CStr) -> i32 = "SDL_SetHint";
+    fn create_window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Option<WindowRef> = "SDL_CreateWindow";
+    fn destroy_window(w: WindowRef) = "SDL_DestroyWindow";
+    fn set_window_size(w: WindowRef, width: i32, height: i32) = "SDL_SetWindowSize";
+    fn window_size(w: WindowRef, mut width: i32, mut height: i32) = "SDL_GetWindowSize";
+    fn usable_bounds(display: i32, mut r: Rect) -> i32 = "SDL_GetDisplayUsableBounds";
+    fn window_display(w: WindowRef) -> i32 = "SDL_GetWindowDisplayIndex";
+    fn create_renderer(w: WindowRef, index: i32, flags: u32) -> Option<RendererRef> = "SDL_CreateRenderer";
+    fn destroy_renderer(r: RendererRef) = "SDL_DestroyRenderer";
+    fn create_texture(r: RendererRef, format: u32, access: i32, w: i32, h: i32) -> Option<TextureRef> = "SDL_CreateTexture";
+    fn set_yuv_mode(mode: i32) = "SDL_SetYUVConversionMode";
+    fn destroy_texture(t: TextureRef) = "SDL_DestroyTexture";
+    fn update_yuv(t: TextureRef, rect: u64, y: u64, y_pitch: i32, u: u64, u_pitch: i32, v: u64, v_pitch: i32) -> i32 = "SDL_UpdateYUVTexture";
+    fn update_nv(t: TextureRef, rect: u64, y: u64, y_pitch: i32, uv: u64, uv_pitch: i32) -> i32 = "SDL_UpdateNVTexture";
+    fn start_text() = "SDL_StartTextInput";
+    fn clear(r: RendererRef) -> i32 = "SDL_RenderClear";
+    fn copy(r: RendererRef, t: TextureRef, src: u64, dst: Rect) -> i32 = "SDL_RenderCopy";
+    fn set_target(r: RendererRef, t: Option<TextureRef>) -> i32 = "SDL_SetRenderTarget";
+    fn present(r: RendererRef) = "SDL_RenderPresent";
+    fn read_pixels(r: RendererRef, rect: u64, format: u32, @ptr mut pixels: [u8], pitch: i32) -> i32 = "SDL_RenderReadPixels";
+    fn poll_event(@ptr mut event: [u8]) -> i32 = "SDL_PollEvent";
+    fn get_clipboard() -> Option<std.ffi.Ptr<u8>> = "SDL_GetClipboardText";
+    fn set_clipboard(text: std.ffi.CStr) -> i32 = "SDL_SetClipboardText";
+    fn free(p: std.ffi.Ptr<u8>) = "SDL_free";
+}
+
+/// The window with its renderer and, once a picture arrived, a texture of that shape.
+pub linear struct Display {
+    priv window: WindowRef
+    priv renderer: RendererRef
+    priv texture: Option<(TextureRef, Picture)>
+}
+
+@derive(Eq, Show)
+pub struct ScreenError {
+    pub what: str
+    pub detail: str
+}
+
+/// A picture as packed RGB, three bytes a pixel.
+pub struct Shot {
+    pub width: i32
+    pub height: i32
+    pub rgb: std.bytes.Bytes
+}
+
+pub service Screen {
+    fn open(title: str, width: i32, height: i32) -> Display from {} fails { ScreenError };
+    fn close(move d: Display);
+    /// Copies the decoder's current picture to the GPU; does nothing when it has none.
+    fn upload(mut d: Display, from_decoder: Decoder) fails { ScreenError };
+    /// Clears the window, draws the picture into `at`, and shows it.
+    fn draw(d: Display, at: Rect) fails { ScreenError };
+    fn size(d: Display) -> (i32, i32);
+    fn resize(d: Display, width: i32, height: i32);
+    /// The part of the window's monitor that panels leave free.
+    fn usable(d: Display) -> Option<Rect>;
+    /// Fills `into` with the next raw `SDL_Event`; false when there is none.
+    fn poll(mut into: std.bytes.Bytes) -> bool;
+    fn clipboard() -> str from {};
+    fn set_clipboard(text: str);
+    /// The current picture in its own size as RGB pixels, drawn by the same renderer as the
+    /// window but off screen: a hidden window has no readable pixels.
+    fn capture(d: Display) -> Option<Shot> from {} fails { ScreenError };
+}
+
+priv fn sdl_failed(what: str) -> ScreenError from {} needs { SdlSys } {
+    ScreenError { what: what.clone(), detail: SdlSys.error().to_str() ?? "unreadable SDL error" }
+}
+
+priv fn paint(d: Display, at: Rect) needs { SdlSys } fails { ScreenError } {
+    if SdlSys.clear(d.renderer) < 0 { fail sdl_failed("clear") }
+    if d.texture is .Some((texture, _)) {
+        if SdlSys.copy(d.renderer, texture, 0, at) < 0 { fail sdl_failed("draw") }
+    }
+}
+
+pub layer Screen.Sdl: Screen needs { SdlSys, std.Unsafe } {
+    fn open(title: str, width: i32, height: i32) -> Display fails { ScreenError } {
+        if SdlSys.init(INIT_VIDEO) < 0 { fail sdl_failed("init") }
+        errdefer SdlSys.quit()
+        // Smooth scaling, and the click that focuses the window also reaches the phone.
+        let _ = SdlSys.set_hint(c"SDL_RENDER_SCALE_QUALITY", c"linear")
+        let _ = SdlSys.set_hint(c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1")
+        provide { std.mem.Arena } {
+            let c_title = std.ffi.CStr.from_str(title) catch { std.Malformed { .. } => c"bscrcpy" }
+            let .Some(window) = SdlSys.create_window(c_title, POS_UNDEFINED, POS_UNDEFINED, width, height, WINDOW_RESIZABLE) else {
+                fail sdl_failed("window")
+            }
+            errdefer SdlSys.destroy_window(window)
+            // No vsync: `present` must not hold up the socket. Without a GPU, take any renderer.
+            let made = SdlSys.create_renderer(window, -1, RENDERER_ACCELERATED)
+            if made is .None { made = SdlSys.create_renderer(window, -1, 0) }
+            let .Some(renderer) = made else { fail sdl_failed("renderer") }
+            SdlSys.start_text()
+            Display { window, renderer, texture: .None }
+        }
+    }
+
+    fn close(move d: Display) {
+        let Display { window, renderer, texture } = move d
+        if texture is .Some((t, _)) { SdlSys.destroy_texture(t) }
+        SdlSys.destroy_renderer(renderer)
+        SdlSys.destroy_window(window)
+        SdlSys.quit()
+    }
+
+    fn upload(mut d: Display, from_decoder: Decoder) fails { ScreenError } {
+        let .Some((picture, p)) = from_decoder.current else { return }
+        let fits = if d.texture is .Some((_, shape)) { shape == picture } else { false }
+        if !fits {
+            if d.texture is .Some((old, _)) { SdlSys.destroy_texture(old) }
+            d.texture = .None
+            let format = match picture.layout {
+                .Planar => FORMAT_IYUV,
+                .Nv12 => FORMAT_NV12,
+            }
+            // Applies to textures created from here on.
+            SdlSys.set_yuv_mode(match picture.matrix {
+                .Jpeg => 0,
+                .Bt601 => 1,
+                .Bt709 => 2,
+            })
+            let .Some(fresh) = SdlSys.create_texture(d.renderer, format, ACCESS_STREAMING, picture.width, picture.height) else {
+                fail sdl_failed("texture")
+            }
+            d.texture = .Some((fresh, picture))
+        }
+        let .Some((t, _)) = d.texture else { return }
+        let code = match picture.layout {
+            .Planar => SdlSys.update_yuv(t, 0, p.y, p.y_pitch, p.u, p.u_pitch, p.v, p.v_pitch),
+            .Nv12 => SdlSys.update_nv(t, 0, p.y, p.y_pitch, p.u, p.u_pitch),
+        }
+        if code < 0 { fail sdl_failed("upload") }
+    }
+
+    fn draw(d: Display, at: Rect) fails { ScreenError } {
+        paint(d, at)?
+        SdlSys.present(d.renderer)
+    }
+
+    fn size(d: Display) -> (i32, i32) {
+        let w: i32 = 0
+        let h: i32 = 0
+        SdlSys.window_size(d.window, mut w, mut h)
+        (w, h)
+    }
+
+    fn resize(d: Display, width: i32, height: i32) {
+        SdlSys.set_window_size(d.window, width, height)
+    }
+
+    fn usable(d: Display) -> Option<Rect> {
+        let r = Rect { x: 0, y: 0, w: 0, h: 0 }
+        let index = SdlSys.window_display(d.window)
+        if index < 0 || SdlSys.usable_bounds(index, mut r) < 0 { return .None }
+        .Some(r)
+    }
+
+    fn poll(mut into: std.bytes.Bytes) -> bool {
+        // Room to spare beyond `EVENT_SIZE`, in case a newer SDL2 grows the union.
+        into.resize(128, 0)
+        SdlSys.poll_event(mut into.slice_mut(0, 128)) == 1
+    }
+
+    fn clipboard() -> str {
+        let .Some(p) = SdlSys.get_clipboard() else { return "" }
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        loop {
+            let b = p.read_at(i)
+            if b == 0 { break }
+            out.push_byte(b)
+            i += 1
+        }
+        SdlSys.free(p)
+        out.into_str_lossy()
+    }
+
+    fn set_clipboard(text: str) {
+        provide { std.mem.Arena } {
+            let c_text = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => return }
+            let _ = SdlSys.set_clipboard(c_text)
+        }
+    }
+
+    fn capture(d: Display) -> Option<Shot> fails { ScreenError } {
+        let .Some((_, picture)) = d.texture else { return .None }
+        let width = picture.width
+        let height = picture.height
+        let .Some(target) = SdlSys.create_texture(d.renderer, FORMAT_ARGB8888, ACCESS_TARGET, width, height) else {
+            fail sdl_failed("capture texture")
+        }
+        defer SdlSys.destroy_texture(target)
+        if SdlSys.set_target(d.renderer, .Some(target)) < 0 { fail sdl_failed("capture target") }
+        defer { let _ = SdlSys.set_target(d.renderer, .None) }
+        paint(d, Rect { x: 0, y: 0, w: width, h: height })?
+        let len = width.to_u64() * height.to_u64() * 3
+        let rgb = std.bytes.Bytes.zeroed(len)
+        if SdlSys.read_pixels(d.renderer, 0, FORMAT_RGB24, mut rgb.slice_mut(0, len), width * 3) < 0 { fail sdl_failed("capture") }
+        .Some(Shot { width, height, rgb: move rgb })
+    }
+}
+
+/// Everything native. The language makes `main` name `std.Unsafe` itself, beside this bundle.
+pub bundle Native = { AvSys, SdlSys, Codec.Ffmpeg, Screen.Sdl }

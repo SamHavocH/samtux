@@ -1,0 +1,121 @@
+/// Handshake and per-packet headers of the scrcpy 5.1 video socket. Pure: no `needs` anywhere.
+///
+/// Wire order on the video socket (forward tunnel):
+///   1. dummy byte `0x00`, sent as soon as the device accepts the connection
+///   2. device name, 64 bytes, NUL padded
+///   3. codec id, `u32` big-endian
+///   4. a session packet with the video size, then media packets; a new session packet
+///      arrives whenever the capture restarts (rotation, for one)
+namespace bscrcpy.protocol
+
+/// The scrcpy release whose private protocol this client speaks. The server refuses any other.
+pub const SERVER_VERSION: str = "5.1"
+pub const DEVICE_NAME_LEN: u64 = 64
+pub const CODEC_ID_LEN: u64 = 4
+pub const HEADER_LEN: u64 = 12
+/// Same ceiling as the official client; a larger size means the stream is out of step.
+pub const MAX_PACKET: u32 = 67_108_864
+
+priv const FLAG_SESSION: u64 = 0x8000_0000_0000_0000
+priv const FLAG_CONFIG: u64 = 0x4000_0000_0000_0000
+priv const FLAG_KEY: u64 = 0x2000_0000_0000_0000
+priv const PTS_MASK: u64 = 0x1fff_ffff_ffff_ffff
+
+/// Why a byte stream is not a valid scrcpy video stream.
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    /// The device could not start the encoder.
+    DeviceConfig
+    /// The device turned the video stream off.
+    StreamDisabled
+    UnknownCodec { id: u32 }
+    /// A media packet came before the first session packet.
+    MissingSession
+    BadVideoSize { width: u32, height: u32 }
+    BadPacketSize { size: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum VideoCodec {
+    H264
+    H265
+    Av1
+}
+
+/// The name the server expects in `video_codec=`.
+pub fn VideoCodec.name(c: VideoCodec) -> str {
+    match c {
+        .H264 => "h264",
+        .H265 => "h265",
+        .Av1 => "av1",
+    }
+}
+
+/// H.26x decoders need the parameter sets (config packet) in front of the next frame.
+pub fn VideoCodec.merges_config(c: VideoCodec) -> bool {
+    c != VideoCodec.Av1
+}
+
+/// Reads the 4-byte codec id.
+pub fn parse_codec_id(id: u32) -> VideoCodec fails { ProtocolError } {
+    match id {
+        0 => fail ProtocolError.StreamDisabled,
+        1 => fail ProtocolError.DeviceConfig,
+        0x6832_3634 => .H264,
+        0x6832_3635 => .H265,
+        0x0061_7631 => .Av1,
+        _ => fail ProtocolError.UnknownCodec { id },
+    }
+}
+
+/// Reads the NUL-padded device name; a damaged name is shown lossily, never refused.
+pub fn parse_device_name(raw: [u8]) -> str {
+    let end: u64 = 0
+    while end < raw.len() && raw[end] != 0 {
+        end += 1
+    }
+    std.text.from_utf8_lossy(raw[0..end])
+}
+
+/// The video size of a capture session.
+@derive(Copy, Eq, Show)
+pub struct Session {
+    pub width: u32
+    pub height: u32
+    pub client_resized: bool
+}
+
+/// The header in front of an encoded packet. A config packet has no presentation time.
+@derive(Copy, Eq, Show)
+pub struct MediaHeader {
+    pub pts_us: Option<u64>
+    pub is_config: bool
+    pub is_key: bool
+    pub size: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum Header {
+    Session { session: Session }
+    Media { media: MediaHeader }
+}
+
+/// Decodes one 12-byte header. `raw` must hold at least `HEADER_LEN` bytes.
+pub fn parse_header(raw: [u8]) -> Header fails { ProtocolError } requires raw.len() >= 12 {
+    let head = std.bytes.load_u64_be(raw, 0)
+    if head & FLAG_SESSION != 0 {
+        let width = std.bytes.load_u32_be(raw, 4)
+        let height = std.bytes.load_u32_be(raw, 8)
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            fail ProtocolError.BadVideoSize { width, height }
+        }
+        return Header.Session(Session { width, height, client_resized: raw[3] & 1 == 1 })
+    }
+    let size = std.bytes.load_u32_be(raw, 8)
+    if size == 0 || size > MAX_PACKET {
+        fail ProtocolError.BadPacketSize { size }
+    }
+    let is_config = head & FLAG_CONFIG != 0
+    let pts_us: Option<u64> = if is_config { .None } else { .Some(head & PTS_MASK) }
+    Header.Media(MediaHeader { pts_us, is_config, is_key: head & FLAG_KEY != 0, size })
+}

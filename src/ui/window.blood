@@ -1,0 +1,119 @@
+/// Window geometry and the decoding of raw SDL events. Pure.
+namespace bscrcpy.ui
+
+@derive(Copy, Eq, Show)
+pub enum MouseButton {
+    Left
+    Middle
+    Right
+    Other
+}
+
+/// The events this client reacts to, in window coordinates.
+@derive(Eq, Show)
+pub enum InputEvent {
+    Quit
+    /// The window needs a repaint: resized, uncovered, or restored.
+    Expose
+    Key { down: bool, repeat: bool, sym: u32, mods: u32 }
+    Text { text: str }
+    Button { down: bool, button: MouseButton, x: i32, y: i32 }
+    Motion { x: i32, y: i32, left_held: bool }
+    Wheel { horizontal: f32, vertical: f32 }
+    ClipboardChanged
+}
+
+/// Decodes one `SDL_Event`, or `.None` for a kind this client ignores.
+pub fn decode_event(raw: [u8]) -> Option<InputEvent> requires raw.len() >= 56 {
+    match std.bytes.load_u32_le(raw, 0) {
+        0x100 => .Some(InputEvent.Quit),
+        0x200 => match raw[12] {
+            // SHOWN, EXPOSED, SIZE_CHANGED, RESTORED
+            1 | 3 | 6 | 9 => .Some(InputEvent.Expose),
+            _ => .None,
+        },
+        0x300 | 0x301 => .Some(InputEvent.Key {
+            down: raw[12] == 1,
+            repeat: raw[13] != 0,
+            sym: std.bytes.load_u32_le(raw, 20),
+            mods: std.bytes.load_u16_le(raw, 24).to_u32(),
+        }),
+        0x303 => {
+            let end: u64 = 12
+            while end < 44 && raw[end] != 0 { end += 1 }
+            .Some(InputEvent.Text(std.text.from_utf8_lossy(raw[12..end])))
+        }
+        0x400 => .Some(InputEvent.Motion {
+            x: std.bytes.load_i32_le(raw, 20),
+            y: std.bytes.load_i32_le(raw, 24),
+            left_held: std.bytes.load_u32_le(raw, 16) & 1 == 1,
+        }),
+        0x401 | 0x402 => {
+            let button: MouseButton = match raw[16] {
+                1 => .Left,
+                2 => .Middle,
+                3 => .Right,
+                _ => .Other,
+            }
+            .Some(InputEvent.Button {
+                down: raw[17] == 1, button,
+                x: std.bytes.load_i32_le(raw, 20), y: std.bytes.load_i32_le(raw, 24),
+            })
+        }
+        0x403 => .Some(InputEvent.Wheel {
+            horizontal: std.f32.from_bits(std.bytes.load_u32_le(raw, 28)),
+            vertical: std.f32.from_bits(std.bytes.load_u32_le(raw, 32)),
+        }),
+        0x900 => .Some(InputEvent.ClipboardChanged),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Size {
+    pub width: i32
+    pub height: i32
+}
+
+/// The largest centred rectangle with the video's shape that fits in the window.
+pub fn fit(video: Size, window: Size) -> bscrcpy.ffi.Rect requires video.width > 0 && video.height > 0 {
+    let vw = video.width.to_i64()
+    let vh = video.height.to_i64()
+    let ww = std.num.max(window.width.to_i64(), 1)
+    let wh = std.num.max(window.height.to_i64(), 1)
+    let (w, h) = if ww * vh > wh * vw { (std.num.max(wh * vw / vh, 1), wh) } else { (ww, std.num.max(ww * vh / vw, 1)) }
+    bscrcpy.ffi.Rect { x: ((ww - w) / 2).to_i32(), y: ((wh - h) / 2).to_i32(), w: w.to_i32(), h: h.to_i32() }
+}
+
+/// First window size for a video: actual size, or shrunk to 90% of the free screen area.
+pub fn initial_size(video: Size, usable: Option<bscrcpy.ffi.Rect>) -> Size requires video.width > 0 && video.height > 0 {
+    let .Some(area) = usable else { return video }
+    let room = Size { width: area.w / 10 * 9, height: area.h / 10 * 9 }
+    if room.width <= 0 || room.height <= 0 || (video.width <= room.width && video.height <= room.height) { return video }
+    let r = fit(video, room)
+    Size { width: r.w, height: r.h }
+}
+
+/// Window size after the video changed shape: the same area scale, turned to the new shape.
+pub fn resized(old_video: Size, window: Size, new_video: Size) -> Size requires old_video.width > 0 && new_video.width > 0 && new_video.height > 0 && old_video.height > 0 {
+    let shown = fit(old_video, window)
+    let long_side = std.num.max(shown.w, shown.h)
+    let r = fit(new_video, Size { width: long_side, height: long_side })
+    Size { width: r.w, height: r.h }
+}
+
+/// A window point in video pixels. Outside the picture it is `.None`, or the nearest edge pixel
+/// when `clamped`, so that a drag can leave the picture.
+pub fn to_video(x: i32, y: i32, at: bscrcpy.ffi.Rect, video: Size, clamped: bool) -> Option<bscrcpy.protocol.Position> {
+    if at.w <= 0 || at.h <= 0 { return .None }
+    let inside = x >= at.x && y >= at.y && x < at.x + at.w && y < at.y + at.h
+    if !inside && !clamped { return .None }
+    let px = std.num.clamp((x - at.x).to_i64(), 0, at.w.to_i64() - 1)
+    let py = std.num.clamp((y - at.y).to_i64(), 0, at.h.to_i64() - 1)
+    .Some(bscrcpy.protocol.Position {
+        x: (px * video.width.to_i64() / at.w.to_i64()).to_i32(),
+        y: (py * video.height.to_i64() / at.h.to_i64()).to_i32(),
+        width: video.width.to_u16(),
+        height: video.height.to_u16(),
+    })
+}

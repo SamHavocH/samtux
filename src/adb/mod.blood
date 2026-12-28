@@ -1,0 +1,92 @@
+/// The `adb` command line behind a service, so sessions can be tested without a phone.
+namespace bscrcpy.adb
+
+/// An `adb` command that failed, with what it printed.
+@derive(Eq, Show)
+pub struct AdbError {
+    pub command: str
+    pub detail: str
+}
+
+/// Runs short `adb` commands to completion and answers their standard output.
+pub service Adb {
+    fn run(args: Vec<str>) -> str from {} fails { AdbError };
+}
+
+/// The real program, usually just `adb`.
+pub layer Adb.Live(move program: str): Adb needs { std.sys.Process } {
+    fn run(args: Vec<str>) -> str fails { AdbError } {
+        let cmd = std.sys.command(program)
+        for a in args { std.sys.arg(mut cmd, a) }
+        std.sys.timeout(mut cmd, 30_000_000_000)
+        try {
+            std.sys.Process.run(cmd)?.stdout.clone()
+        } catch {
+            std.sys.Nonzero { output } => {
+                let said = if output.stderr.trim().is_empty() { output.stdout.clone() } else { output.stderr.clone() }
+                fail AdbError { command: std.text.join(args, " "), detail: said.trim() }
+            }
+            std.sys.IoError { kind, .. } => fail AdbError { command: std.text.join(args, " "), detail: "$program: $kind" },
+        }
+    }
+}
+
+/// Records every command and answers `devices` with a fixed listing.
+pub layer Adb.Recorded(move devices: str, move log: Shared<Mutex<Vec<str>>>): Adb {
+    fn run(args: Vec<str>) -> str fails { AdbError } {
+        let line = std.text.join(args, " ")
+        log.with_mutex { seen => seen.push(line.clone()) }
+        if line == "devices" { devices.clone() } else { "" }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Device {
+    pub serial: str
+    /// `device` when usable; `unauthorized` and `offline` are the usual others.
+    pub state: str
+}
+
+/// Reads the output of `adb devices`.
+pub fn parse_devices(listing: str) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for line in listing.lines() {
+        if line.starts_with("*") || line.starts_with("List of devices") { continue }
+        let parts = line.trim().split("\t")
+        if parts.len() < 2 { continue }
+        out.push(Device { serial: parts[0].clone(), state: parts[1].trim() })
+    }
+    out
+}
+
+/// Why no device could be chosen.
+@derive(Eq, Show)
+pub enum PickError {
+    NoDevice
+    NotFound { serial: str }
+    NotReady { serial: str, state: str }
+    Ambiguous { serials: str }
+}
+
+/// The device to use: the one asked for, or the only one that is ready.
+pub fn pick_device(devices: Vec<Device>, wanted: str) -> str fails { PickError } {
+    if !wanted.is_empty() {
+        for d in devices {
+            if d.serial == wanted {
+                if d.state != "device" { fail PickError.NotReady { serial: d.serial.clone(), state: d.state.clone() } }
+                return d.serial.clone()
+            }
+        }
+        fail PickError.NotFound { serial: wanted.clone() }
+    }
+    let ready: Vec<str> = []
+    for d in devices {
+        if d.state == "device" { ready.push(d.serial.clone()) }
+    }
+    if ready.len() > 1 { fail PickError.Ambiguous { serials: std.text.join(ready, ", ") } }
+    if ready.len() == 1 { return ready[0].clone() }
+    if devices.len() > 0 {
+        fail PickError.NotReady { serial: devices[0].serial.clone(), state: devices[0].state.clone() }
+    }
+    fail PickError.NoDevice
+}

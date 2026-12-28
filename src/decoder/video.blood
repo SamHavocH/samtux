@@ -1,0 +1,79 @@
+/// Encoded packets in, pictures out.
+namespace bscrcpy.decoder
+
+/// Where to decode.
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    /// NVDEC, else VAAPI, else the CPU.
+    Auto
+    Software
+    Nvdec
+    Vaapi
+}
+
+/// An FFmpeg decoder name and the hardware to give it.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub name: str
+    pub accel: bscrcpy.ffi.Accel
+}
+
+/// The decoders to try, in order.
+pub fn candidates(codec: bscrcpy.protocol.VideoCodec, backend: Backend) -> Vec<Candidate> {
+    // FFmpeg's own `av1` decoder only drives GPUs; the CPU needs dav1d.
+    let (gpu, cpu) = match codec {
+        .H264 => ("h264", "h264"),
+        .H265 => ("hevc", "hevc"),
+        .Av1 => ("av1", "libdav1d"),
+    }
+    let out: Vec<Candidate> = []
+    if backend is .Auto | .Nvdec { out.push(Candidate { name: gpu.clone(), accel: .Nvdec }) }
+    if backend is .Auto | .Vaapi { out.push(Candidate { name: gpu.clone(), accel: .Vaapi }) }
+    if backend is .Auto | .Software { out.push(Candidate { name: cpu.clone(), accel: .Cpu }) }
+    out
+}
+
+pub linear struct VideoDecoder {
+    pub handle: bscrcpy.ffi.Decoder
+    /// The decoder in use, for messages.
+    pub label: str
+    priv merges_config: bool
+    /// Parameter sets waiting for the next frame.
+    priv config: std.bytes.Bytes
+}
+
+/// Opens the first candidate that works; fails with the last one's error.
+pub fn VideoDecoder.open(codec: bscrcpy.protocol.VideoCodec, backend: Backend) -> VideoDecoder from {} needs { bscrcpy.ffi.Codec } fails { bscrcpy.ffi.CodecError } {
+    let last = bscrcpy.ffi.CodecError.Missing { name: codec.name() }
+    for c in candidates(codec, backend) {
+        match try bscrcpy.ffi.Codec.open(c.name, c.accel) {
+            .Ok(handle) => {
+                return VideoDecoder {
+                    handle: move handle, label: "${c.name} (${c.accel})", merges_config: codec.merges_config(), config: std.bytes.Bytes.new(),
+                }
+            }
+            .Err(e) => last = e,
+        }
+    }
+    fail last
+}
+
+/// Feeds one packet. Afterwards call `next_picture` until it answers `.None`.
+pub fn VideoDecoder.feed(mut d: VideoDecoder, media: bscrcpy.protocol.MediaHeader, payload: [u8]) needs { bscrcpy.ffi.Codec } fails { bscrcpy.ffi.CodecError } {
+    if media.is_config && d.merges_config {
+        d.config.clear()
+        d.config.push_bytes(payload)
+        return
+    }
+    bscrcpy.ffi.Codec.send(mut d.handle, d.config, payload, media.pts_us)?
+    d.config.clear()
+}
+
+pub fn VideoDecoder.next_picture(mut d: VideoDecoder) -> Option<bscrcpy.ffi.Picture> needs { bscrcpy.ffi.Codec } fails { bscrcpy.ffi.CodecError } {
+    bscrcpy.ffi.Codec.receive(mut d.handle)?
+}
+
+pub fn VideoDecoder.close(move d: VideoDecoder) needs { bscrcpy.ffi.Codec } {
+    let VideoDecoder { handle, label: _, merges_config: _, config: _ } = move d
+    bscrcpy.ffi.Codec.close(move handle)
+}
