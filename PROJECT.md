@@ -141,9 +141,9 @@ One phone so far: Galaxy S25, Android 17, December 2026.
 - [x] Sound in all four codecs
 - [x] Touch, text, clipboard and phone screen off
 - [x] Automatic opening, closing and reconnection over Wi-Fi
-- [x] Claude reading the screen, tapping, typing plain text and deleting
+- [x] Claude reading the screen, tapping, deleting, and typing, accents and emoji included
 - [ ] Reading the QR code of `samtux pair`
-- [ ] Claude swiping, and pasting text with accents or emoji
+- [ ] Claude swiping
 
 ## Bundled server
 

@@ -11,10 +11,56 @@ priv fn attribute(tag: str, name: str) -> str {
     out.finish()
 }
 
+/// The character that `&code;` stands for; `.None` when it stands for nothing known.
+priv fn entity(code: str) -> Option<u32> {
+    match code {
+        "quot" => .Some(34),
+        "amp" => .Some(38),
+        "apos" => .Some(39),
+        "lt" => .Some(60),
+        "gt" => .Some(62),
+        _ => {
+            if !code.starts_with("#") { return .None }
+            let n = std.num.parse_u32(code[1..code.len()]) ?? 0xFFFFFFFF
+            // Line breaks and the like would split the one line that each element gets.
+            if n < 32 { .Some(32) } else if n <= 0x10FFFF { .Some(n) } else { .None }
+        }
+    }
+}
+
+/// Undoes XML's escapes in one pass, so that what a person typed as `&lt;` stays that way. Android
+/// writes an emoji as one number or as the two halves of UTF-16.
 priv fn unescape(s: str) -> str {
     if !s.contains("&") { return s.trim() }
-    s.replace("&#10;", " ").replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
-        .replace("&amp;", "&").trim()
+    let out = std.text.Builder.new()
+    let high: Option<u32> = .None
+    let is_first = true
+    for part in s.split("&") {
+        if is_first {
+            is_first = false
+            out.push_str(part)
+            continue
+        }
+        let end = part.find(";") ?? part.len()
+        let found: Option<u32> = if end < part.len() { entity(part[0..end]) } else { .None }
+        let .Some(c) = found else {
+            high = .None
+            out.push_str("&$part")
+            continue
+        }
+        let rest = part[end + 1..part.len()]
+        if c >= 0xD800 && c < 0xDC00 {
+            high = if rest.is_empty() { .Some(c) } else { .None }
+        } else if c >= 0xDC00 && c < 0xE000 {
+            if high is .Some(h) { out.push_str(std.text.from_scalar(0x10000 + (h - 0xD800) * 1024 + (c - 0xDC00))) }
+            high = .None
+        } else {
+            high = .None
+            out.push_str(std.text.from_scalar(c))
+        }
+        out.push_str(rest)
+    }
+    out.finish().trim()
 }
 
 /// `[left,top][right,bottom]` to the middle; `.None` for something with no size.

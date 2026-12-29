@@ -64,3 +64,14 @@ test "buttons are where they are drawn" {
     let look = samtux.ui.BarLook { height: 400, hover: .None, claude_on: true, screen_on: true }
     assert samtux.ui.draw_bar(look).len() == 48 * 400 * 4
 }
+
+priv fn read(text: str) -> str { samtux.agent.describe_screen("<node text=\"$text\" package=\"a\" bounds=\"[0,0][2,2]\"/>") }
+
+test "emoji and escapes on the screen are read as they look" {
+    assert read("at\u{e9} j\u{e1} &#128077;!") == "app: a\n1,1 \"at\u{e9} j\u{e1} \u{1F44D}!\"\n"
+    assert read("&#55357;&#56397;&#128077;") == "app: a\n1,1 \"\u{1F44D}\u{1F44D}\"\n"
+    assert read("a&#10;b &amp;lt; &amp;#128077; &lt;") == "app: a\n1,1 \"a b &lt; &#128077; <\"\n"
+    // Halves without their pair, numbers that are no character, and stray signs.
+    assert read("x&#55357;y&#56397;z") == "app: a\n1,1 \"xyz\"\n"
+    assert read("&#9999999; &nada; R&D") == "app: a\n1,1 \"&#9999999; &nada; R&D\"\n"
+}

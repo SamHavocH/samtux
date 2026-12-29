@@ -112,8 +112,8 @@ Claude Code session, ask for what you want.
 - **Watch it work.** Claude is told to ask before sending messages and to leave passwords and payments
   to you, but those are instructions, not a barrier. Text on the screen may also try to mislead it.
 
-Reading the screen, tapping and typing plain text have been tried on a real phone. Swiping and pasting
-text with accents or emoji have so far been tested only against the simulated one.
+Reading the screen, tapping and typing, accents and emoji included, have been tried on a real phone.
+Swiping has so far been tested only against the simulated one.
 
 ## If something goes wrong
 

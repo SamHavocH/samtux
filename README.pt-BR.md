@@ -112,8 +112,8 @@ Claude Code, peça o que quiser.
   pagamentos com você, mas isso é orientação, não barreira. Um texto na tela também pode tentar
   enganá-lo.
 
-Ler a tela, tocar e digitar texto simples já foram testados num celular de verdade. Arrastar e colar
-texto com acento ou emoji, por enquanto, só no celular simulado.
+Ler a tela, tocar e digitar, inclusive acentos e emoji, já foram testados num celular de verdade.
+Arrastar, por enquanto, só no celular simulado.
 
 ## Se algo der errado
 
